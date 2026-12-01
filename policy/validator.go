@@ -65,6 +65,14 @@ func WeakEqual(left, right string) bool {
 	return a.Valid && b.Valid && a.Opaque == b.Opaque
 }
 
+// StrongTag reports whether the field value is a syntactically valid entity
+// tag without the W/ weakness prefix. Two strong tags denote the same bytes
+// only when their opaque values are identical.
+func StrongTag(s string) bool {
+	t := ParseTag(s)
+	return t.Valid && !t.Weak
+}
+
 func NotModified(request, stored http.Header) bool {
 	raw := request.Values("If-None-Match")
 	if len(raw) != 0 {

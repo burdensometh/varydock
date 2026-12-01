@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 
 	"varydock/policy"
@@ -61,6 +62,7 @@ const (
 	Validated          Validation = "validated"
 	ChangedVary        Validation = "changed-vary"
 	DifferentValidator Validation = "different-validator"
+	Contradicted       Validation = "contradicted"
 	Unsuitable         Validation = "unsuitable-304"
 )
 
@@ -98,6 +100,56 @@ func MergeNotModified(saved http.Header, id variant.Identity, used policy.Valida
 		}
 	}
 	if len(h.Values("Set-Cookie")) != 0 || !policy.Continuous(merged, response.Timing) {
+		return Merge{Decision: Unsuitable}
+	}
+	return Merge{Header: merged, Decision: Validated}
+}
+
+// MergeHeadValidation confirms a stored representation from a conditional HEAD
+// exchange that returned a complete 200. The body is unchanged only when the
+// origin restates the same strong entity tag and the same representation
+// length. Absent, weak, changed or conflicting evidence is not Validated; the
+// caller invalidates the stored variant so the next GET fetches all bytes.
+func MergeHeadValidation(saved http.Header, id variant.Identity, size int64, used policy.Validator, response Response) Merge {
+	if response.Status != http.StatusOK || used.ETag == "" || !policy.StrongTag(used.ETag) {
+		return Merge{Decision: Unsuitable}
+	}
+	h := response.Header
+	tag := h.Get("ETag")
+	if !policy.StrongTag(tag) || !policy.WeakEqual(tag, used.ETag) {
+		return Merge{Decision: Contradicted}
+	}
+	lengths := h.Values("Content-Length")
+	if len(lengths) != 1 {
+		return Merge{Decision: Unsuitable}
+	}
+	length, err := strconv.ParseInt(strings.TrimSpace(lengths[0]), 10, 64)
+	if err != nil {
+		return Merge{Decision: Unsuitable}
+	}
+	if length != size {
+		return Merge{Decision: Contradicted}
+	}
+	if len(h.Values("Vary")) != 0 {
+		names, err := variant.Names(h)
+		if err != nil {
+			return Merge{Decision: Unsuitable}
+		}
+		if !id.SameNames(names) {
+			return Merge{Decision: ChangedVary}
+		}
+	}
+	if len(h.Values("Set-Cookie")) != 0 {
+		return Merge{Decision: Unsuitable}
+	}
+	merged := saved.Clone()
+	merged.Del("Age")
+	for _, name := range []string{"Date", "Cache-Control", "Expires", "Etag", "Last-Modified", "Vary"} {
+		if values := h.Values(name); len(values) != 0 {
+			merged[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
+		}
+	}
+	if !policy.Continuous(merged, response.Timing) {
 		return Merge{Decision: Unsuitable}
 	}
 	return Merge{Header: merged, Decision: Validated}

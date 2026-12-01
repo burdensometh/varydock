@@ -39,8 +39,15 @@ func validateAttempts(e Event) error {
 			return errors.New("hit event does not agree with its selection")
 		}
 	case Revalidated:
-		if len(e.Attempts) != 1 || e.Attempts[0].Status != http.StatusNotModified ||
-			e.Selected == nil || e.Selected.Object != e.Delivered.Object {
+		// A conditional GET confirms with a 304. A conditional HEAD can also
+		// confirm when the origin restates matching metadata in a bodyless
+		// 200; either way the bytes must be the selected ones.
+		if len(e.Attempts) != 1 || e.Selected == nil || e.Selected.Object != e.Delivered.Object {
+			return errors.New("revalidation event lacks a matching upstream confirmation")
+		}
+		confirmed := e.Attempts[0].Status == http.StatusNotModified ||
+			(e.Method == http.MethodHead && e.Attempts[0].Status == http.StatusOK)
+		if !confirmed {
 			return errors.New("revalidation event lacks a matching upstream confirmation")
 		}
 	case Unavailable:

@@ -25,3 +25,21 @@ func TestConditionalTagLists(t *testing.T) {
 		t.Fatal("last modification time did not match")
 	}
 }
+
+func TestStrongTag(t *testing.T) {
+	for value, want := range map[string]bool{
+		`"v1"`:      true,
+		`W/"v1"`:    false,
+		`""`:        true,
+		`v1`:        false,
+		`"a b"`:     false,
+		`"a\"b"`:    false,
+		`W/""`:      false,
+		` "v1" `:    true,
+		`"v1", "x"`: false,
+	} {
+		if got := StrongTag(value); got != want {
+			t.Errorf("StrongTag(%q)=%v, want %v", value, got, want)
+		}
+	}
+}

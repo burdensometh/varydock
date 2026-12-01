@@ -111,11 +111,12 @@ func Decide(method string, rules RequestRules, rep *Representation, now time.Tim
 		return decision
 	}
 	decision.Mode = ModeFetch
-	if method == http.MethodGet {
-		decision.Validator = FromHeaders(rep.Header)
-		if decision.Validator.Available() {
-			decision.Mode = ModeValidate
-		}
+	// A stale HEAD may confirm a stored representation with a conditional
+	// exchange. A 304 confirms directly; a complete 200 only confirms when it
+	// restates a matching strong entity tag and representation length.
+	decision.Validator = FromHeaders(rep.Header)
+	if decision.Validator.Available() {
+		decision.Mode = ModeValidate
 	}
 	return decision
 }

@@ -27,11 +27,14 @@ func (p *Proxy) fetch(t *transaction, validator policy.Validator, unconditional 
 		return originFailure(in.Context(), attempt.Failure)
 	}
 	t.event.Attempts = append(t.event.Attempts, attempt)
-	if validator.Available() && origin.Status == http.StatusNotModified && t.view.Record != nil {
+	if validator.Available() && origin.Status == http.StatusNotModified && t.view.Record != nil && in.Method == http.MethodGet {
 		return p.confirm(t, validator, origin)
 	}
 	if unconditional && origin.Status == http.StatusNotModified {
 		return problem(http.StatusBadGateway, observe.Failure, "unexpected-not-modified", "origin did not provide a complete response")
+	}
+	if validator.Available() && t.view.Record != nil && in.Method == http.MethodHead {
+		return p.confirmHead(t, validator, origin)
 	}
 	return p.deliverOrigin(t, origin, unconditional || validator.Available())
 }
@@ -70,6 +73,106 @@ func (p *Proxy) confirm(t *transaction, validator policy.Validator, origin upstr
 		return problem(http.StatusBadGateway, observe.Failure, "refresh-store-error", "cache could not confirm the new metadata")
 	}
 	return p.cached(t, *receipt.Record, body, observe.Revalidated)
+}
+
+// confirmHead applies origin evidence about a stale representation to a HEAD
+// request without taking a body. A 304, or a 200 that restates the same strong
+// entity tag and representation length, renews the freshness metadata so a
+// later GET can serve the stored bytes. Contradictory evidence (a changed Vary
+// set, a different tag, or a different length) invalidates the stored variant
+// so the next GET must fetch a complete origin response instead of reusing
+// bytes the origin may have replaced. Evidence that is merely inconclusive
+// leaves the variant for its own GET revalidation. A HEAD never stores a
+// representation of its own.
+func (p *Proxy) confirmHead(t *transaction, validator policy.Validator, origin upstream.Response) response {
+	old := *t.view.Record
+	switch origin.Status {
+	case http.StatusNotModified:
+		merge := upstream.MergeNotModified(old.Header, old.Identity, validator, origin)
+		if merge.Decision != upstream.Validated {
+			t.note(string(merge.Decision))
+			// The origin answered our validator with a 304 it then could not
+			// reconcile with the stored metadata. Nothing can be reused
+			// safely, so drop the variant and mirror the GET fallback with an
+			// unconditional origin exchange.
+			p.invalidateHead(t, merge.Decision)
+			return p.fetch(t, policy.Validator{}, true)
+		}
+		return p.renewHead(t, old, merge.Header, origin.Timing, origin)
+	case http.StatusOK:
+		merge := upstream.MergeHeadValidation(old.Header, old.Identity, old.Object.Bytes, validator, origin)
+		if merge.Decision != upstream.Validated {
+			t.note(string(merge.Decision))
+			if merge.Decision == upstream.Contradicted || merge.Decision == upstream.ChangedVary {
+				// The origin described different bytes than the ones stored.
+				// Drop them so the next GET cannot reuse a replaced body.
+				p.invalidateHead(t, merge.Decision)
+			}
+			return p.deliverOrigin(t, origin, true)
+		}
+		return p.renewHead(t, old, merge.Header, origin.Timing, origin)
+	default:
+		// The origin answered neither confirmation nor a complete HEAD. The
+		// stored representation is left alone so its next GET can validate.
+		return p.deliverOrigin(t, origin, true)
+	}
+}
+
+// renewHead publishes confirmed freshness metadata and answers the HEAD from
+// the saved fields without opening a body. The object reference is unchanged.
+// If the local bytes cannot be offered, the variant is dropped and the origin
+// answer is relayed so the next GET must obtain a complete response.
+func (p *Proxy) renewHead(t *transaction, old store.Record, header http.Header, timing policy.Timing, origin upstream.Response) response {
+	in := t.input
+	if !p.bodyAvailable(old) {
+		t.note("validated-body-unavailable")
+		p.remove(t)
+		return p.deliverOrigin(t, origin, true)
+	}
+	result := old
+	result.Timing = timing
+	result.Header = header
+	if policy.ParseDirectives(in.Header).Has("no-store") {
+		return p.cached(t, result, nil, observe.Revalidated)
+	}
+	receipt, err := p.cache.Refresh(in.Context(), t.view, header, timing)
+	t.publication("refresh", receipt)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrConflict):
+			t.note("refresh-conflict")
+		case in.Context().Err() != nil:
+			return canceled()
+		default:
+			t.note("refresh-store-error")
+			p.log.Warn("store refresh", "target", in.resource.Target, "error", err)
+			return problem(http.StatusBadGateway, observe.Failure, "refresh-store-error", "cache could not confirm the new metadata")
+		}
+	} else {
+		result = *receipt.Record
+	}
+	return p.cached(t, result, nil, observe.Revalidated)
+}
+
+// bodyAvailable checks that the stored object can still be opened without
+// reading its bytes.
+func (p *Proxy) bodyAvailable(record store.Record) bool {
+	lease, err := p.cache.Pin(record)
+	if err != nil {
+		return false
+	}
+	return lease.Close() == nil
+}
+
+// invalidateHead drops stored bytes a HEAD could not confirm. A changed field
+// set makes every selection under the resource unreliable, so the whole
+// manifest is retired; other contradictions only discard the selected variant.
+func (p *Proxy) invalidateHead(t *transaction, decision upstream.Validation) {
+	if decision == upstream.ChangedVary {
+		p.retire(t)
+		return
+	}
+	p.remove(t)
 }
 
 func (p *Proxy) deliverOrigin(t *transaction, origin upstream.Response, evaluateClient bool) response {
