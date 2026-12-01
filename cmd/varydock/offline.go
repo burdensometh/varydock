@@ -199,3 +199,18 @@ func collectCommand(args []string, out, diagnostic io.Writer) (err error) {
 	result, err := cache.Collect(*apply)
 	return errors.Join(err, writeJSON(out, result))
 }
+
+func migrateCommand(args []string, out, diagnostic io.Writer) error {
+	flags := newFlags("migrate", diagnostic)
+	root := flags.String("cache-dir", "", "cache directory with its writer stopped")
+	if err := parse(flags, args); err != nil {
+		return flagResult(err)
+	}
+	if err := requireRoot(*root); err != nil {
+		return err
+	}
+	// The migration takes a shared writer lock and performs its own atomic
+	// per-manifest replacement, so it runs entirely offline against the disk.
+	report, err := store.MigrateIdentityEncoding(*root)
+	return errors.Join(writeJSON(out, report), err)
+}

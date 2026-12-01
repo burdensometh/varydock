@@ -22,9 +22,13 @@ const (
 	maxValueBytes = 16 << 10
 )
 
+// Field names one Vary field and the ordered request values captured for it.
+// Values is always serialized, including as an explicit empty array, so a
+// present field with an empty value stays distinguishable from an absent
+// field. Repeated header lines appear as multiple entries, in wire order.
 type Field struct {
 	Name   string   `json:"name"`
-	Values []string `json:"values,omitempty"`
+	Values []string `json:"values"`
 }
 
 type Identity struct {

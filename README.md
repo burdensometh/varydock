@@ -31,7 +31,9 @@ To load serve options from a file, pass `serve -config settings.json`. JSON fiel
 
 `manifests/` contains revisioned JSON files keyed by origin and request target. Each active record includes the ordered Vary selection values, received response headers and times, and a SHA-256 body reference. `objects/` contains the actual response bytes by digest. A body is synced before the new manifest is published by atomic replacement. An origin 304 can publish a new generation using the same object. A previous body can remain on disk until collection.
 
-`events.v1.jsonl` records request outcomes, the selected and delivered generations, logical origin attempts, measured connection times and publication receipts. Sequence numbers continue on reopen. Use the admin listener only from the same trusted local environment as the proxy. Requests and stored metadata can contain application data.
+Variant identities use a versioned, reversible field-value encoding. The current `v2` envelope is `{"version":"v2","key":<sha256>,"fields":[{"name":...,"values":[...]}]}`. The envelope keeps the three field shapes apart: an absent field (no entry), a present empty value (an entry with an empty `values` list) and repeated lines for one field (several entries in `values`). The legacy `v1` on-disk shape was a bare array of `{name, values}` objects with no version marker. Readers accept both encodings; every new write emits `v2`. The fingerprint hashing is unchanged, so a variant keeps the same `key` across encodings and existing journal references still resolve.
+
+`events.v1.jsonl` records request outcomes, the selected and delivered generations, logical origin attempts, measured connection times and publication receipts. Each subject optionally carries `identity_version` (`v1` or `v2`); events written before the migration omit it and are treated as `v1`. Sequence numbers continue on reopen. Use the admin listener only from the same trusted local environment as the proxy. Requests and stored metadata can contain application data.
 
 | Entry point | Result |
 | --- | --- |
@@ -48,8 +50,13 @@ To load serve options from a file, pass `serve -config settings.json`. JSON fiel
 | `varydock checkpoint -cache-dir ./var -out ./saved` | Snapshot a stopped writer's active v1 state and journal |
 | `varydock diff -from ./saved -to ./var` | Compare representation revisions, headers and object references |
 | `varydock collect -cache-dir ./var` | List unreachable objects. Pass `-apply` with the server stopped to remove them |
+| `varydock migrate -cache-dir ./var` | Convert legacy v1 variant identities to the versioned v2 encoding |
 
 For a consistent multi-file audit or inventory, stop the writer first. A checkpoint keeps the original manifest and journal encoding. Add `-retained` to include inactive objects. The checkpoint directory can itself be opened by `serve`.
+
+### Identity encoding migration
+
+Run `varydock migrate` with the writer stopped. It transcodes one manifest at a time and replaces each file atomically, so a cache containing both v1 and v2 records stays readable throughout. The migration is idempotent: manifests already on v2 are skipped, and an interrupted run can be retried without ever turning one variant into two. Variant fingerprints, generations and body references are preserved byte-for-byte, so after reopening the same request still selects the original body and validator. Old journal events that only contain a bare v1 identity continue to reconcile under `audit`, which reports `identity_v1_references` and `identity_v2_references` separately; new events always record the encoding version they were written with.
 
 ## Test and demo
 

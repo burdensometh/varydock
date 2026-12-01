@@ -10,6 +10,7 @@ import (
 	"varydock/policy"
 	"varydock/store"
 	"varydock/upstream"
+	"varydock/variant"
 )
 
 const EventVersion = 1
@@ -27,16 +28,39 @@ const (
 )
 
 type Subject struct {
-	Variant    string       `json:"variant"`
-	Generation uint64       `json:"generation"`
-	Object     store.Object `json:"object"`
+	Variant string `json:"variant"`
+	// IdentityVersion records which reversible encoding produced the variant
+	// fingerprint. It is omitted for events written before the migration;
+	// readers treat a missing value as the legacy v1 encoding.
+	IdentityVersion variant.WireVersion `json:"identity_version,omitempty"`
+	Generation      uint64              `json:"generation"`
+	Object          store.Object        `json:"object"`
 }
 
 func SubjectOf(record *store.Record) *Subject {
 	if record == nil {
 		return nil
 	}
-	return &Subject{Variant: record.Identity.Key, Generation: record.Generation, Object: record.Object}
+	return &Subject{
+		Variant:         record.Identity.Key,
+		IdentityVersion: record.IdentityVersion(),
+		Generation:      record.Generation,
+		Object:          record.Object,
+	}
+}
+
+// ref is the version-independent identity of a representation. Audit
+// reconciliation matches on these fields so v1 journal events and v2
+// manifests describe the same variant even though their wire encodings
+// differ.
+type subjectRef struct {
+	Variant    string
+	Generation uint64
+	Object     store.Object
+}
+
+func (s Subject) ref() subjectRef {
+	return subjectRef{Variant: s.Variant, Generation: s.Generation, Object: s.Object}
 }
 
 type Attempt struct {
@@ -106,6 +130,13 @@ func (e Event) validate() error {
 		}
 		if subject.Generation == 0 || len(subject.Variant) != 64 || subject.Object.Validate() != nil {
 			return errors.New("invalid event representation reference")
+		}
+		// Events predating the encoding migration omit the version; those are
+		// legacy v1 references. New events must name a supported encoding.
+		switch subject.IdentityVersion {
+		case "", variant.VersionV1, variant.VersionV2:
+		default:
+			return fmt.Errorf("unsupported variant identity version %q", subject.IdentityVersion)
 		}
 	}
 	if (e.Outcome == Hit || e.Outcome == Revalidated) && e.Delivered == nil {

@@ -22,6 +22,7 @@ Usage:
   varydock report   -cache-dir ./var
   varydock replay   -cache-dir ./var
   varydock collect  -cache-dir ./var
+  varydock migrate  -cache-dir ./var
   varydock version
 
 Use -h after a command to see its flags.
@@ -62,7 +63,7 @@ func run(ctx context.Context, args []string, out, diagnostic io.Writer) error {
 		if len(flags) != 0 {
 			return &exitError{2, errors.New("version accepts no arguments")}
 		}
-		return writeJSON(out, map[string]int{"cache": 1, "journal": 1})
+		return writeJSON(out, map[string]any{"cache": 1, "journal": 1, "identity": map[string]string{"current": "v2", "legacy": "v1"}})
 	case "serve":
 		return serveCommand(ctx, flags, out, diagnostic)
 	case "inspect":
@@ -81,6 +82,8 @@ func run(ctx context.Context, args []string, out, diagnostic io.Writer) error {
 		return replayCommand(flags, out, diagnostic)
 	case "collect":
 		return collectCommand(flags, out, diagnostic)
+	case "migrate":
+		return migrateCommand(flags, out, diagnostic)
 	default:
 		return &exitError{2, fmt.Errorf("unknown command %q", command)}
 	}

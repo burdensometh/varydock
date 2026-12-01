@@ -3,6 +3,7 @@ package store
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -68,6 +69,70 @@ type Record struct {
 	Timing     policy.Timing    `json:"timing"`
 	Object     Object           `json:"object"`
 	Published  time.Time        `json:"published"`
+
+	// encoding records the wire format the identity was decoded from. New
+	// records and migrations use the versioned v2 envelope. It is not part of
+	// the logical record and never serialized directly.
+	encoding variant.WireVersion
+}
+
+// recordWire keeps a stable JSON field order for both encoding generations.
+type recordWire struct {
+	Identity   json.RawMessage `json:"variant"`
+	Generation uint64          `json:"generation"`
+	Header     http.Header     `json:"header"`
+	Timing     policy.Timing   `json:"timing"`
+	Object     Object          `json:"object"`
+	Published  time.Time       `json:"published"`
+}
+
+// IdentityVersion reports the on-disk encoding backing this record's variant
+// identity. Records built in memory default to the current v2 encoding.
+func (r Record) IdentityVersion() variant.WireVersion {
+	if r.encoding == "" {
+		return variant.VersionV2
+	}
+	return r.encoding
+}
+
+// MarshalJSON always emits the versioned, reversible v2 identity envelope,
+// even when the record was originally decoded from a legacy v1 manifest.
+func (r Record) MarshalJSON() ([]byte, error) {
+	encoded, err := variant.EncodeV2(r.Identity)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(recordWire{
+		Identity:   encoded,
+		Generation: r.Generation,
+		Header:     r.Header,
+		Timing:     r.Timing,
+		Object:     r.Object,
+		Published:  r.Published,
+	})
+}
+
+// UnmarshalJSON accepts both the legacy v1 bare-array identity and the v2
+// versioned envelope, remembering which one was on disk.
+func (r *Record) UnmarshalJSON(data []byte) error {
+	var wire recordWire
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	id, version, err := variant.DecodeWire(wire.Identity)
+	if err != nil {
+		return err
+	}
+	*r = Record{
+		Identity:   id,
+		Generation: wire.Generation,
+		Header:     wire.Header,
+		Timing:     wire.Timing,
+		Object:     wire.Object,
+		Published:  wire.Published,
+		encoding:   version,
+	}
+	return nil
 }
 
 func (r Record) clone() Record {
