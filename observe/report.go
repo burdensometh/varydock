@@ -16,6 +16,7 @@ type Counter struct {
 	LastSequence        uint64                   `json:"last_sequence"`
 	BodyBytes           int64                    `json:"body_bytes"`
 	OriginAttempts      uint64                   `json:"origin_attempts"`
+	SharedDeliveries    uint64                   `json:"shared_deliveries"`
 	ConditionalAttempts uint64                   `json:"conditional_attempts"`
 	WireAttempts        uint64                   `json:"wire_attempts"`
 	ReusedConnections   uint64                   `json:"reused_connections"`
@@ -39,6 +40,9 @@ func (c *Counter) Add(e Event) {
 	c.LastSequence = e.Sequence
 	c.BodyBytes += e.BodyBytes
 	c.ByOutcome[e.Outcome]++
+	if e.Shared {
+		c.SharedDeliveries++
+	}
 	if e.Status != 0 {
 		c.ByStatus[strconv.Itoa(e.Status)]++
 	}
@@ -121,6 +125,7 @@ type Explanation struct {
 	Outcome        Outcome  `json:"outcome"`
 	Status         int      `json:"status"`
 	OriginAttempts int      `json:"origin_attempts"`
+	Shared         bool     `json:"shared,omitempty"`
 	Selected       *Subject `json:"selected,omitempty"`
 	Delivered      *Subject `json:"delivered,omitempty"`
 }
@@ -131,13 +136,16 @@ func Replay(path string, filter Filter, emit func(Explanation) error) error {
 			return nil
 		}
 		result := Explanation{Sequence: e.Sequence, Target: e.Resource.Target, Reason: explain(e),
-			Outcome: e.Outcome, Status: e.Status, OriginAttempts: len(e.Attempts), Selected: e.Selected, Delivered: e.Delivered}
+			Outcome: e.Outcome, Status: e.Status, OriginAttempts: len(e.Attempts), Shared: e.Shared,
+			Selected: e.Selected, Delivered: e.Delivered}
 		return emit(result)
 	})
 }
 
 func explain(e Event) string {
 	switch {
+	case e.Shared:
+		return "delivered from another request's conditional revalidation"
 	case e.Status == http.StatusGatewayTimeout && len(e.Attempts) == 0:
 		return "no reusable cached response"
 	case e.Rules.Bypass:

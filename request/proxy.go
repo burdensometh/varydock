@@ -29,6 +29,7 @@ type Proxy struct {
 	now     func() time.Time
 	log     *slog.Logger
 	gate    *Gate
+	flights *flightGroup
 }
 
 func New(config Config) (*Proxy, error) {
@@ -41,7 +42,8 @@ func New(config Config) (*Proxy, error) {
 	if config.Log == nil {
 		config.Log = slog.Default()
 	}
-	return &Proxy{cache: config.Cache, origin: config.Origin, journal: config.Journal, now: config.Now, log: config.Log, gate: config.Gate}, nil
+	return &Proxy{cache: config.Cache, origin: config.Origin, journal: config.Journal, now: config.Now,
+		log: config.Log, gate: config.Gate, flights: newFlightGroup()}, nil
 }
 
 type incoming struct {
@@ -144,6 +146,11 @@ func (p *Proxy) resolve(t *transaction) response {
 			return problem(http.StatusGatewayTimeout, observe.Unavailable, "cached-body-unavailable", "cached response body is unavailable")
 		}
 		return p.fetch(t, policy.Validator{}, true)
+	case policy.ModeValidate:
+		// Concurrent requests that selected the same stale representation
+		// share one conditional origin exchange. Each still applies its own
+		// client conditional headers to the delivered result.
+		return p.revalidate(t, decision.Validator)
 	default:
 		return p.fetch(t, decision.Validator, false)
 	}

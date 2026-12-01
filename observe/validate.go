@@ -39,7 +39,14 @@ func validateAttempts(e Event) error {
 			return errors.New("hit event does not agree with its selection")
 		}
 	case Revalidated:
-		if len(e.Attempts) != 1 || e.Attempts[0].Status != http.StatusNotModified ||
+		if e.Shared {
+			// A waiter reuses the leader's exchange, so it records no origin
+			// attempts of its own but must still mirror the delivered object.
+			if len(e.Attempts) != 0 || e.Selected == nil || e.Delivered == nil ||
+				e.Selected.Object != e.Delivered.Object {
+				return errors.New("shared revalidation event lacks a matching selection")
+			}
+		} else if len(e.Attempts) != 1 || e.Attempts[0].Status != http.StatusNotModified ||
 			e.Selected == nil || e.Selected.Object != e.Delivered.Object {
 			return errors.New("revalidation event lacks a matching upstream confirmation")
 		}
@@ -47,6 +54,9 @@ func validateAttempts(e Event) error {
 		if len(e.Attempts) != 0 || e.Status != http.StatusGatewayTimeout {
 			return errors.New("unavailable event includes an origin exchange or wrong status")
 		}
+	}
+	if e.Shared && len(e.Attempts) != 0 {
+		return errors.New("shared delivery cannot record its own origin exchange")
 	}
 	if e.Delivered != nil && e.Method == http.MethodGet && e.Status == http.StatusOK &&
 		e.Outcome != Canceled && e.BodyBytes != e.Delivered.Object.Bytes {

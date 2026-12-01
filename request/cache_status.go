@@ -14,6 +14,8 @@ func cacheStatus(t *transaction, r response, now time.Time) string {
 	status := strings.Builder{}
 	status.WriteString("VaryDock")
 	switch {
+	case t.event.Shared:
+		status.WriteString("; detail=\"shared-revalidation\"")
 	case r.outcome == observe.Hit:
 		status.WriteString("; hit")
 	case r.failure == "request-capacity":

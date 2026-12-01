@@ -68,11 +68,14 @@ type Event struct {
 	Selected    *Subject            `json:"selected,omitempty"`
 	Attempts    []Attempt           `json:"attempts,omitempty"`
 	Publication *Publication        `json:"publication,omitempty"`
-	Delivered   *Subject            `json:"delivered,omitempty"`
-	Outcome     Outcome             `json:"outcome"`
-	Status      int                 `json:"status,omitempty"`
-	BodyBytes   int64               `json:"body_bytes"`
-	Failure     string              `json:"failure,omitempty"`
+	// Shared marks a delivery that reused another request's in-progress
+	// conditional revalidation instead of contacting the origin itself.
+	Shared    bool     `json:"shared,omitempty"`
+	Delivered *Subject `json:"delivered,omitempty"`
+	Outcome   Outcome  `json:"outcome"`
+	Status    int      `json:"status,omitempty"`
+	BodyBytes int64    `json:"body_bytes"`
+	Failure   string   `json:"failure,omitempty"`
 }
 
 func (e Event) validate() error {

@@ -12,13 +12,20 @@ import (
 const responseLabel = "X-Varydock-Cache"
 
 func (p *Proxy) cached(t *transaction, record store.Record, body []byte, outcome observe.Outcome) response {
+	return clientResult(t.input, p.cachedResult(record, body, outcome), true)
+}
+
+// cachedResult builds a delivery from a stored record without applying the
+// caller's client conditional headers. A shared revalidation hands the same
+// result to several requests, each of which evaluates its own conditionals.
+func (p *Proxy) cachedResult(record store.Record, body []byte, outcome observe.Outcome) response {
 	headers := record.Header.Clone()
 	headers.Set("Age", strconv.FormatInt(policy.CurrentAge(headers, record.Timing, p.now()).Seconds, 10))
 	headers.Set("Content-Length", strconv.FormatInt(record.Object.Bytes, 10))
-	return clientResult(t.input, response{
+	return response{
 		status: http.StatusOK, header: headers, body: body,
 		outcome: outcome, delivered: &record,
-	}, true)
+	}
 }
 
 func clientResult(in incoming, r response, evaluate bool) response {
