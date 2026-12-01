@@ -59,7 +59,7 @@ func compareManifests(left, right []Manifest, filter InventoryFilter) Diff {
 	for resource := range rightMap {
 		resources[resource] = struct{}{}
 	}
-	result := Diff{Version: FormatVersion, Resources: []ResourceChange{}}
+	result := Diff{Version: SegmentFormat, Resources: []ResourceChange{}}
 	for resource := range resources {
 		a, b := leftMap[resource], rightMap[resource]
 		changes := variantChanges(a.Records, b.Records)

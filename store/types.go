@@ -135,6 +135,11 @@ type snapshot struct {
 	data       Manifest
 	candidates []variant.Candidate
 	byKey      map[string]int
+	segmented  bool
+	// corrupt is non-nil when the resource's on-disk metadata failed
+	// verification. Such a snapshot carries no trusted records and must
+	// never be assembled into a delivered representation.
+	corrupt *Corruption
 }
 
 func snapshotOf(m Manifest) *snapshot {
@@ -150,6 +155,15 @@ func snapshotOf(m Manifest) *snapshot {
 	return s
 }
 
+func corruptSnapshot(c Corruption) *snapshot {
+	return &snapshot{
+		data:       Manifest{Resource: Resource{Origin: "", Target: c.Target}},
+		candidates: []variant.Candidate{},
+		byKey:      map[string]int{},
+		corrupt:    &c,
+	}
+}
+
 type View struct {
 	Resource Resource
 	Record   *Record
@@ -163,6 +177,20 @@ func (v View) revision() uint64 {
 		return 0
 	}
 	return v.snapshot.data.Revision
+}
+
+// Corruption reports the failing resource and segment when the view's
+// resource failed segmented verification; otherwise it returns nil.
+func (v View) Corruption() *Corruption {
+	if v.snapshot == nil {
+		return nil
+	}
+	return v.snapshot.corrupt
+}
+
+// Segmented reports whether the resource is currently stored as v2 segments.
+func (v View) Segmented() bool {
+	return v.snapshot != nil && v.snapshot.segmented
 }
 
 func (v View) generation(id string) uint64 {

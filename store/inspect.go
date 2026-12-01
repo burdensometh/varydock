@@ -29,13 +29,13 @@ func Inspect(root string) (*Reader, error) {
 }
 
 func (r *Reader) Manifests() ([]Manifest, error) {
-	keys, err := r.layout.keys()
+	keys, err := r.layout.stateKeys()
 	if err != nil {
 		return nil, err
 	}
 	data := make([]Manifest, 0, len(keys))
 	for _, key := range keys {
-		manifest, err := r.layout.read(key)
+		manifest, _, err := r.layout.loadState(key)
 		if err != nil {
 			return nil, fmt.Errorf("inspect %s: %w", key, err)
 		}
@@ -49,6 +49,29 @@ func (r *Reader) Manifests() ([]Manifest, error) {
 		return a.Target < b.Target
 	})
 	return data, nil
+}
+
+// stateKeys lists every resource key regardless of its on-disk format.
+func (p layout) stateKeys() ([]string, error) {
+	v1, err := p.keys()
+	if err != nil {
+		return nil, err
+	}
+	v2, err := p.segmentKeys()
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(v1)+len(v2))
+	result := make([]string, 0, len(v1)+len(v2))
+	for _, key := range append(append([]string{}, v1...), v2...) {
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, key)
+	}
+	sort.Strings(result)
+	return result, nil
 }
 
 func (r *Reader) Objects() ([]Object, error) {

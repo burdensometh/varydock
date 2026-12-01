@@ -31,7 +31,7 @@ type Checkpoint struct {
 }
 
 func FreezeV1(ctx context.Context, options CheckpointOptions) (result Checkpoint, err error) {
-	result.Version = FormatVersion
+	result.Version = SegmentFormat
 	reader, err := Inspect(options.Source)
 	if err != nil {
 		return result, err
@@ -189,12 +189,7 @@ func writeCheckpoint(ctx context.Context, source, target layout, manifests []Man
 			return err
 		}
 		key := manifest.Resource.Key()
-		// Preserve the byte representation emitted by the v1 writer.
-		raw, err := os.ReadFile(source.statePath(key))
-		if err != nil {
-			return err
-		}
-		if _, err := replace(target.statePath(key), raw, nil); err != nil {
+		if err := copyState(source, target, key); err != nil {
 			return err
 		}
 		result.Manifests++
@@ -204,6 +199,39 @@ func writeCheckpoint(ctx context.Context, source, target layout, manifests []Man
 		return err
 	}
 	return errors.Join(lock.Sync(), lock.Close())
+}
+
+// copyState preserves the native byte representation of whichever format the
+// resource uses: a single v1 manifest file or a directory of v2 segments.
+func copyState(source, target layout, key string) error {
+	if _, err := os.Stat(source.indexPath(key)); err == nil {
+		entries, err := os.ReadDir(source.segmentDir(key))
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(target.segmentDir(key), 0o750); err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			raw, err := os.ReadFile(filepath.Join(source.segmentDir(key), entry.Name()))
+			if err != nil {
+				return err
+			}
+			destination := filepath.Join(target.segmentDir(key), entry.Name())
+			if _, err := replace(destination, raw, nil); err != nil {
+				return err
+			}
+		}
+		return syncDirectory(target.segmentDir(key))
+	}
+	raw, err := os.ReadFile(source.statePath(key))
+	if err != nil {
+		return err
+	}
+	if _, err := replace(target.statePath(key), raw, nil); err != nil {
+		return err
+	}
+	return nil
 }
 
 func copyBody(ctx context.Context, source, target layout, ref Object) error {

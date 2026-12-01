@@ -123,6 +123,17 @@ func (p *Proxy) resolve(t *transaction) response {
 	if !in.rules.Bypass {
 		t.view = p.cache.Select(in.resource, in.selectHeaders)
 	}
+	if bad := t.view.Corruption(); bad != nil {
+		// The resource's segmented metadata failed verification. Never
+		// assemble a representation from the bad segment: fall back to the
+		// origin, or report unavailable without an origin call when the
+		// request pins itself to the cache.
+		t.note("segment-corrupt")
+		if in.rules.OnlyCached {
+			return problem(http.StatusGatewayTimeout, observe.Unavailable, "only-if-cached", "cached metadata failed verification")
+		}
+		return p.fetch(t, policy.Validator{}, true)
+	}
 	var rep *policy.Representation
 	if record := t.view.Record; record != nil {
 		rep = &policy.Representation{Header: record.Header, Timing: record.Timing}

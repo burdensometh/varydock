@@ -72,7 +72,7 @@ func inspectCommand(args []string, out, diagnostic io.Writer) error {
 		Manifests []store.Manifest `json:"manifests"`
 		Objects   *[]store.Object  `json:"objects,omitempty"`
 	}
-	result := listing{Version: store.FormatVersion, Manifests: []store.Manifest{}}
+	result := listing{Version: store.SegmentFormat, Manifests: []store.Manifest{}}
 	for _, m := range all {
 		if *filter == "" || m.Resource.Target == *filter {
 			result.Manifests = append(result.Manifests, m)

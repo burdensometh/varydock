@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -38,6 +39,7 @@ type Cache struct {
 	resourceLimit int64
 	now           func() time.Time
 	hook          Hook
+	migrating     map[string]struct{}
 	stats         counters
 }
 
@@ -56,6 +58,8 @@ type counters struct {
 type Status struct {
 	Format          int    `json:"format"`
 	Resources       int    `json:"resources"`
+	Segmented       int    `json:"segmented_resources"`
+	Corrupt         int    `json:"corrupt_resources"`
 	Variants        int    `json:"variants"`
 	ActiveObjects   int    `json:"active_objects"`
 	ActiveBytes     int64  `json:"active_bytes"`
@@ -106,7 +110,7 @@ func Open(config Config) (*Cache, error) {
 	cache := &Cache{
 		layout: p, lock: lock, current: make(map[string]*snapshot),
 		maxVariants: config.MaxVariants, maxObject: config.MaxObject, now: config.Now, hook: config.Hook,
-		resourceLimit: config.MaxResourceBytes,
+		resourceLimit: config.MaxResourceBytes, migrating: make(map[string]struct{}),
 	}
 	if err := cache.load(); err != nil {
 		cache.Close()
@@ -123,12 +127,33 @@ func (c *Cache) load() error {
 	if err != nil {
 		return err
 	}
+	segmented, err := c.layout.segmentKeys()
+	if err != nil {
+		return err
+	}
+	all := make(map[string]struct{}, len(keys)+len(segmented))
 	for _, key := range keys {
-		data, err := c.layout.read(key)
+		all[key] = struct{}{}
+	}
+	for _, key := range segmented {
+		all[key] = struct{}{}
+	}
+	for key := range all {
+		data, isSegmented, err := c.layout.loadState(key)
 		if err != nil {
+			var bad Corruption
+			if errors.As(err, &bad) {
+				// A bad segment isolates one resource: keep it marked
+				// unavailable instead of failing the whole cache open.
+				c.current[key] = corruptSnapshot(bad)
+				c.stats.readFailures.Add(1)
+				continue
+			}
 			return fmt.Errorf("open cache resource %s: %w", key, err)
 		}
-		c.current[key] = snapshotOf(data)
+		snap := snapshotOf(data)
+		snap.segmented = isSegmented
+		c.current[key] = snap
 	}
 	return nil
 }
@@ -151,7 +176,10 @@ func (c *Cache) Select(resource Resource, headers http.Header) View {
 
 	view := View{Resource: resource, snapshot: s}
 	c.stats.selections.Add(1)
-	if s == nil {
+	if s == nil || s.corrupt != nil {
+		// An unknown resource is a plain miss; a corrupt resource is a
+		// miss the caller may surface as an origin fallback. No record
+		// assembled from a bad segment is ever exposed here.
 		return view
 	}
 	match := variant.Select(s.candidates, headers)
@@ -166,12 +194,19 @@ func (c *Cache) Select(resource Resource, headers http.Header) View {
 }
 
 func (c *Cache) Status() Status {
-	result := Status{Format: FormatVersion}
+	result := Status{Format: SegmentFormat}
 	c.mu.RLock()
-	result.Resources = len(c.current)
-	seen := make(map[string]struct{})
 	for _, s := range c.current {
+		if s.corrupt != nil {
+			result.Corrupt++
+			continue
+		}
+		result.Resources++
+		if s.segmented {
+			result.Segmented++
+		}
 		result.Variants += len(s.data.Records)
+		seen := make(map[string]struct{})
 		for _, r := range s.data.Records {
 			if _, present := seen[r.Object.SHA256]; !present {
 				seen[r.Object.SHA256] = struct{}{}
@@ -193,9 +228,36 @@ func (c *Cache) Status() Status {
 	return result
 }
 
+// Corruptions reports every resource whose segmented metadata failed
+// verification, located down to the bad segment.
+func (c *Cache) Corruptions() []Corruption {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	result := make([]Corruption, 0)
+	for key, s := range c.current {
+		if s.corrupt != nil {
+			issue := *s.corrupt
+			if issue.ResourceKey == "" {
+				issue.ResourceKey = key
+			}
+			result = append(result, issue)
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].ResourceKey != result[j].ResourceKey {
+			return result[i].ResourceKey < result[j].ResourceKey
+		}
+		return result[i].Segment < result[j].Segment
+	})
+	return result
+}
+
 func activeObjects(snapshots map[string]*snapshot) map[string]Object {
 	active := make(map[string]Object)
 	for _, s := range snapshots {
+		if s.corrupt != nil {
+			continue
+		}
 		for _, record := range s.data.Records {
 			active[record.Object.SHA256] = record.Object
 		}

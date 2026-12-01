@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 
 	"varydock/store"
 )
@@ -38,7 +39,7 @@ type generationKey struct {
 }
 
 func Reconcile(root string) (Audit, error) {
-	result := Audit{Format: store.FormatVersion, Issues: []Issue{}, UnreferencedObjects: []store.Object{}}
+	result := Audit{Format: store.SegmentFormat, Issues: []Issue{}, UnreferencedObjects: []store.Object{}}
 	disk, err := store.Inspect(root)
 	if err != nil {
 		return result, err
@@ -48,7 +49,11 @@ func Reconcile(root string) (Audit, error) {
 		return result, err
 	}
 	for _, d := range diagnosis.Issues {
-		result.Issues = append(result.Issues, Issue{Scope: d.Kind, Resource: d.Path, Detail: d.Detail})
+		issue := Issue{Scope: d.Kind, Resource: d.Path, Detail: d.Detail}
+		if strings.HasPrefix(d.Path, "segments/") {
+			issue.Resource = segmentTarget(d.Path)
+		}
+		result.Issues = append(result.Issues, issue)
 	}
 	result.PendingFiles = diagnosis.Pending
 	manifests, objects := diagnosis.Manifests, diagnosis.Objects
@@ -139,4 +144,15 @@ func Reconcile(root string) (Audit, error) {
 func eventIssue(e Event, subject Subject, detail string) Issue {
 	return Issue{Scope: "event", Sequence: e.Sequence, Resource: e.Resource.Target,
 		Generation: subject.Generation, Object: subject.Object.SHA256, Detail: detail}
+}
+
+// segmentTarget extracts the resource key portion of a segments/ diagnostic
+// path so the issue can be attributed to a resource even when its index is
+// unreadable.
+func segmentTarget(path string) string {
+	parts := strings.SplitN(path, "/", 3)
+	if len(parts) >= 2 {
+		return parts[1]
+	}
+	return path
 }

@@ -79,6 +79,43 @@ func diffCommand(args []string, out, diagnostic io.Writer) error {
 	return writeJSON(out, result)
 }
 
+func migrateCommand(ctx context.Context, args []string, out, diagnostic io.Writer) error {
+	flags := newFlags("migrate", diagnostic)
+	root := flags.String("cache-dir", "", "cache directory with v1 manifests to convert")
+	target := flags.String("target", "", "select exact origin-form target")
+	origin := flags.String("origin", "", "select exact origin URL")
+	if err := parse(flags, args); err != nil {
+		return flagResult(err)
+	}
+	if err := requireRoot(*root); err != nil {
+		return err
+	}
+	cache, err := store.Open(store.Config{Root: *root})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = cache.Close() }()
+	if *target != "" || *origin != "" {
+		inventory, err := cache.Inventory(store.InventoryFilter{Origin: *origin, Target: *target}, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		if len(inventory.Resources) != 1 {
+			return &exitError{2, errors.New("migration target does not identify one resource")}
+		}
+		receipt, err := cache.Migrate(ctx, inventory.Resources[0].Resource)
+		if err != nil {
+			return err
+		}
+		return writeJSON(out, map[string]any{"migrated": []store.Resource{inventory.Resources[0].Resource}, "receipt": receipt})
+	}
+	migrated, problems, err := cache.MigrateAll(ctx)
+	if writeErr := writeJSON(out, map[string]any{"migrated": migrated, "issues": problems}); writeErr != nil {
+		return errors.Join(err, writeErr)
+	}
+	return err
+}
+
 func checkpointCommand(ctx context.Context, args []string, out, diagnostic io.Writer) error {
 	flags := newFlags("checkpoint", diagnostic)
 	root := flags.String("cache-dir", "", "source v1 cache directory with its writer stopped")

@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"varydock/store"
 )
 
 const usage = `VaryDock v1
@@ -18,7 +20,8 @@ Usage:
   varydock inventory -cache-dir ./var
   varydock audit    -cache-dir ./var
   varydock checkpoint -cache-dir ./var -out ./saved
-  varydock diff -from ./saved -to ./var
+  varydock diff     -from ./saved -to ./var
+  varydock migrate  -cache-dir ./var
   varydock report   -cache-dir ./var
   varydock replay   -cache-dir ./var
   varydock collect  -cache-dir ./var
@@ -62,7 +65,7 @@ func run(ctx context.Context, args []string, out, diagnostic io.Writer) error {
 		if len(flags) != 0 {
 			return &exitError{2, errors.New("version accepts no arguments")}
 		}
-		return writeJSON(out, map[string]int{"cache": 1, "journal": 1})
+		return writeJSON(out, map[string]int{"cache": store.SegmentFormat, "journal": 1})
 	case "serve":
 		return serveCommand(ctx, flags, out, diagnostic)
 	case "inspect":
@@ -73,6 +76,8 @@ func run(ctx context.Context, args []string, out, diagnostic io.Writer) error {
 		return checkpointCommand(ctx, flags, out, diagnostic)
 	case "diff":
 		return diffCommand(flags, out, diagnostic)
+	case "migrate":
+		return migrateCommand(ctx, flags, out, diagnostic)
 	case "audit":
 		return auditCommand(flags, out, diagnostic)
 	case "report":

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
 	"time"
 
@@ -51,6 +52,14 @@ func (c *Cache) Publish(ctx context.Context, view View, change Change, body []by
 		return Receipt{}, ErrClosed
 	}
 	current := c.current[key]
+	wasCorrupt := current != nil && current.corrupt != nil
+	if wasCorrupt {
+		// On-disk metadata failed verification and must not be built on.
+		// A complete origin response replaces it wholesale; record the
+		// replacement as a fresh revision-1 manifest.
+		current = nil
+		view = View{Resource: view.Resource}
+	}
 	if generation(current, id) != view.generation(id) ||
 		(current != nil && len(current.data.Records) == 0 && current.data.Revision != view.revision()) {
 		return c.conflict()
@@ -78,6 +87,11 @@ func (c *Cache) Publish(ctx context.Context, view View, change Change, body []by
 	if receipt.Revision == 0 && created {
 		err = errors.Join(err, c.removeUnreferencedObject(ref))
 	}
+	if receipt.Revision != 0 && wasCorrupt {
+		// The repair is published as v1; drop the untrusted segment
+		// directory so a reopen cannot prefer the stale bad segments.
+		err = errors.Join(err, c.layout.removeSegmented(key))
+	}
 	if receipt.Revision != 0 {
 		c.stats.writes.Add(1)
 	}
@@ -97,6 +111,9 @@ func (c *Cache) Refresh(ctx context.Context, view View, headers http.Header, tim
 		return Receipt{}, ErrClosed
 	}
 	current := c.current[key]
+	if current == nil || current.corrupt != nil {
+		return Receipt{}, ErrConflict
+	}
 	if generation(current, old.Identity.Key) != old.Generation {
 		return c.conflict()
 	}
@@ -113,7 +130,7 @@ func (c *Cache) Refresh(ctx context.Context, view View, headers http.Header, tim
 	return receipt, err
 }
 
-// Retire writes an empty v1 manifest while preserving the revision counter.
+// Retire writes an empty manifest while preserving the revision counter.
 func (c *Cache) Retire(ctx context.Context, view View) (Receipt, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -124,6 +141,9 @@ func (c *Cache) Retire(ctx context.Context, view View) (Receipt, error) {
 	if current == nil {
 		return Receipt{}, nil
 	}
+	if current.corrupt != nil {
+		return Receipt{}, *current.corrupt
+	}
 	if current.data.Revision != view.revision() {
 		return c.conflict()
 	}
@@ -131,7 +151,7 @@ func (c *Cache) Retire(ctx context.Context, view View) (Receipt, error) {
 	if err != nil {
 		return Receipt{}, err
 	}
-	receipt, err := c.commit(ctx, nil, view.Resource, revision, nil, "retire")
+	receipt, err := c.commit(ctx, current, view.Resource, revision, nil, "retire")
 	if receipt.Revision != 0 {
 		c.stats.retirements.Add(1)
 	}
@@ -150,6 +170,9 @@ func (c *Cache) Remove(ctx context.Context, view View) (Receipt, error) {
 		return Receipt{}, ErrClosed
 	}
 	current := c.current[view.Resource.Key()]
+	if current == nil || current.corrupt != nil {
+		return Receipt{}, ErrConflict
+	}
 	id := view.Record.Identity.Key
 	if generation(current, id) != view.Record.Generation {
 		return c.conflict()
@@ -165,7 +188,9 @@ func (c *Cache) Remove(ctx context.Context, view View) (Receipt, error) {
 			truncated.Records = append(truncated.Records, record)
 		}
 	}
-	receipt, err := c.commit(ctx, snapshotOf(truncated), view.Resource, revision, nil, "remove")
+	next := snapshotOf(truncated)
+	next.segmented = current.segmented
+	receipt, err := c.commit(ctx, next, view.Resource, revision, nil, "remove")
 	if receipt.Revision != 0 {
 		c.stats.retirements.Add(1)
 	}
@@ -194,10 +219,13 @@ func maxTime(a, b time.Time) time.Time {
 
 func (c *Cache) commit(ctx context.Context, current *snapshot, resource Resource, revision uint64, update *Record, kind string) (Receipt, error) {
 	next := Manifest{Version: FormatVersion, Resource: resource, Revision: revision, Records: []Record{}}
-	if current != nil {
+	if current != nil && current.corrupt == nil {
 		next.Records = slices.Clone(current.data.Records)
 	}
-	if update != nil {
+	if kind == "retire" {
+		// Retire keeps the revision counter but drops every record.
+		next.Records = []Record{}
+	} else if update != nil {
 		if i := findRecord(next.Records, update.Identity.Key); i >= 0 {
 			next.Records[i] = *update
 		} else {
@@ -212,13 +240,24 @@ func (c *Cache) commit(ctx context.Context, current *snapshot, resource Resource
 		}
 	}
 	key := resource.Key()
-	visible, err := c.layout.write(key, next, func() error {
+	segmented := current != nil && current.segmented
+	// An emptied resource (retire/remove of the last variant) cannot be
+	// expressed as record-carrying segments. It returns to a single v1
+	// file while keeping its revision counter; the old segments are
+	// dropped atomically with that publication.
+	useSegments := segmented && len(next.Records) > 0
+	visible, err := c.writeState(key, next, useSegments, func() error {
 		return c.check(ctx, BeforeManifest, kind, resource, revision)
 	})
 	if !visible {
 		return Receipt{}, err
 	}
-	c.current[key] = snapshotOf(next)
+	if segmented && !useSegments {
+		_ = c.layout.removeSegmented(key)
+	}
+	snap := snapshotOf(next)
+	snap.segmented = useSegments
+	c.current[key] = snap
 	receipt := Receipt{ResourceKey: key, Revision: revision, Durable: err == nil}
 	if update != nil {
 		record := update.clone()
@@ -228,6 +267,119 @@ func (c *Cache) commit(ctx context.Context, current *snapshot, resource Resource
 		return receipt, fmt.Errorf("manifest is visible; sync failed: %w", err)
 	}
 	return receipt, c.checkAfter(ctx, kind, resource, revision)
+}
+
+// writeState persists a manifest in the requested format. Segmented writes
+// publish the index atomically after every segment file is durable; v1
+// writes keep the original single-file encoding.
+func (c *Cache) writeState(key string, data Manifest, segmented bool, beforeRename func() error) (bool, error) {
+	if segmented {
+		visible, _, err := c.layout.writeSegmented(key, data, beforeRename)
+		return visible, err
+	}
+	return c.layout.write(key, data, beforeRename)
+}
+
+// Migrate converts one v1 resource to independently verifiable segments.
+// The conversion preserves every record field, variant key and body
+// reference, and leaves the v1 manifest readable until the segment index is
+// published. An interrupted conversion resumes on a later call or reopen.
+func (c *Cache) Migrate(ctx context.Context, resource Resource) (Receipt, error) {
+	if err := resource.Validate(); err != nil {
+		return Receipt{}, err
+	}
+	key := resource.Key()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lock == nil {
+		return Receipt{}, ErrClosed
+	}
+	if _, busy := c.migrating[key]; busy {
+		return Receipt{}, errors.New("resource migration already in progress")
+	}
+	current := c.current[key]
+	if current != nil && current.corrupt != nil {
+		return Receipt{}, *current.corrupt
+	}
+	if current != nil && current.segmented {
+		// A previous run already published the segments; only the stale
+		// v1 copy may remain, which makes this a resumable no-op.
+		if err := os.Remove(c.layout.statePath(key)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return Receipt{}, err
+		}
+		_ = syncDirectory(c.layout.manifests)
+		return Receipt{ResourceKey: key, Revision: current.data.Revision, Durable: true}, nil
+	}
+	c.migrating[key] = struct{}{}
+	defer delete(c.migrating, key)
+
+	// Re-read the v1 manifest from disk so the conversion preserves its
+	// exact records, fields, variant keys and body references.
+	data, err := c.layout.read(key)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Receipt{}, nil
+		}
+		return Receipt{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Receipt{}, err
+	}
+	revision := data.Revision
+	visible, _, err := c.layout.writeSegmented(key, data, func() error {
+		return c.check(ctx, BeforeManifest, "migrate", resource, revision)
+	})
+	if err != nil || !visible {
+		return Receipt{}, err
+	}
+	// The v1 copy is removed only after the segmented index is durable and
+	// verified; readers therefore always see at least one complete format.
+	if err := os.Remove(c.layout.statePath(key)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Receipt{ResourceKey: key, Revision: revision, Durable: false}, err
+	}
+	_ = syncDirectory(c.layout.manifests)
+	snap := snapshotOf(data)
+	snap.segmented = true
+	c.current[key] = snap
+	if err := c.checkAfter(ctx, "migrate", resource, revision); err != nil {
+		return Receipt{ResourceKey: key, Revision: revision, Durable: true}, err
+	}
+	return Receipt{ResourceKey: key, Revision: revision, Durable: true}, nil
+}
+
+// MigrateAll converts every still-v1 resource and returns the resource keys
+// that switched format in this call. A failing resource is reported and
+// skipped, leaving the remaining resources migratable and readable.
+func (c *Cache) MigrateAll(ctx context.Context) ([]Resource, []Corruption, error) {
+	c.mu.Lock()
+	keys := make([]string, 0, len(c.current))
+	for key, snap := range c.current {
+		if snap.corrupt == nil && !snap.segmented {
+			keys = append(keys, key)
+		}
+	}
+	c.mu.Unlock()
+
+	migrated := make([]Resource, 0, len(keys))
+	var problems []Corruption
+	for _, key := range keys {
+		c.mu.RLock()
+		snap := c.current[key]
+		c.mu.RUnlock()
+		if snap == nil {
+			continue
+		}
+		if _, err := c.Migrate(ctx, snap.data.Resource); err != nil {
+			var bad Corruption
+			if errors.As(err, &bad) {
+				problems = append(problems, bad)
+				continue
+			}
+			return migrated, problems, err
+		}
+		migrated = append(migrated, snap.data.Resource)
+	}
+	return migrated, problems, nil
 }
 
 func (c *Cache) check(ctx context.Context, point Point, kind string, resource Resource, revision uint64) error {

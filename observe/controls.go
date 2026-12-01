@@ -92,7 +92,7 @@ func (f *Faults) Arm(spec FaultSpec) error {
 		return errors.New("unknown fault action")
 	}
 	switch spec.Kind {
-	case "", "publish", "refresh", "retire", "remove":
+	case "", "publish", "refresh", "retire", "remove", "migrate":
 	default:
 		return errors.New("unknown publication kind")
 	}

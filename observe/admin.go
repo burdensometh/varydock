@@ -37,7 +37,9 @@ func (a Admin) Handler() http.Handler {
 		mux.HandleFunc("GET /v1/fault", a.fault)
 		mux.HandleFunc("DELETE /v1/fault", a.release)
 		mux.HandleFunc("POST /v1/collect", a.collect)
+		mux.HandleFunc("POST /v1/migrate", a.migrate)
 	}
+	mux.HandleFunc("GET /v1/corruptions", a.corruptions)
 	return mux
 }
 
@@ -144,6 +146,50 @@ func (a Admin) collect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+// migrate upgrades v1 single-file manifests to independently verifiable v2
+// segments. With no body it converts every remaining v1 resource; a target
+// resource may be selected by request target or origin URL.
+func (a Admin) migrate(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Target string `json:"target"`
+		Origin string `json:"origin"`
+	}
+	if r.ContentLength != 0 {
+		if err := readJSON(w, r, &input); err != nil {
+			writeProblem(w, http.StatusBadRequest, "invalid migration request")
+			return
+		}
+	}
+	if input.Target != "" || input.Origin != "" {
+		inventory, err := a.Cache.Inventory(store.InventoryFilter{Origin: input.Origin, Target: input.Target}, a.Clock.Now())
+		if err != nil {
+			writeProblem(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		if len(inventory.Resources) != 1 {
+			writeProblem(w, http.StatusNotFound, "migration target does not identify one resource")
+			return
+		}
+		receipt, err := a.Cache.Migrate(r.Context(), inventory.Resources[0].Resource)
+		if err != nil {
+			writeProblem(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"migrated": []store.Resource{inventory.Resources[0].Resource}, "receipt": receipt})
+		return
+	}
+	migrated, problems, err := a.Cache.MigrateAll(r.Context())
+	if err != nil {
+		writeProblem(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"migrated": migrated, "issues": problems})
+}
+
+func (a Admin) corruptions(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"corruptions": a.Cache.Corruptions()})
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, value any) error {

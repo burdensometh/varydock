@@ -56,6 +56,9 @@ func (c *Cache) Inventory(filter InventoryFilter, now time.Time) (Inventory, err
 	}
 	source := make([]Manifest, 0, len(c.current))
 	for _, s := range c.current {
+		if s.corrupt != nil {
+			continue
+		}
 		if filter.includes(s.data.Resource) {
 			source = append(source, s.data)
 		}
@@ -79,7 +82,7 @@ func (r *Reader) Inventory(filter InventoryFilter, now time.Time) (Inventory, er
 }
 
 func inventoryAt(manifests []Manifest, now time.Time) Inventory {
-	result := Inventory{Version: FormatVersion, AsOf: now.UTC(), Resources: []InventoryResource{}}
+	result := Inventory{Version: SegmentFormat, AsOf: now.UTC(), Resources: []InventoryResource{}}
 	unique := make(map[string]struct{})
 	for _, m := range manifests {
 		r := InventoryResource{Resource: m.Resource, ResourceKey: m.Resource.Key(),

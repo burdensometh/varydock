@@ -146,7 +146,7 @@ func (c serveConfig) serve(ctx context.Context, out io.Writer, logger *slog.Logg
 	data.server.WriteTimeout = c.writeTimeout
 	servers := []*listener{data}
 	ready := readiness{Proxy: data.listener.Addr().String(), Origin: origin.Origin(),
-		Format: store.FormatVersion, ManualClock: clock.Manual()}
+		Format: store.SegmentFormat, ManualClock: clock.Manual()}
 	if c.admin != "" {
 		admin := observe.Admin{Cache: cache, Journal: journal, Clock: clock, Faults: faults, Admission: gate.Snapshot}
 		control, err := listen("admin", c.admin, admin.Handler())
