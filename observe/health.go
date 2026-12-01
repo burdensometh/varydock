@@ -21,6 +21,7 @@ type HealthStatus struct {
 	Ready                bool   `json:"ready"`
 	EventVersion         int    `json:"event_version"`
 	JournalSyncedThrough uint64 `json:"journal_synced_through"`
+	PagedSyncedThrough   uint64 `json:"paged_synced_through,omitempty"`
 	Reason               string `json:"reason,omitempty"`
 }
 
@@ -31,11 +32,18 @@ func (j *Journal) Health() HealthStatus {
 		Ready: j.file != nil && j.problem == nil, EventVersion: EventVersion,
 		JournalSyncedThrough: j.counts.LastSequence,
 	}
+	if j.paged != nil {
+		result.PagedSyncedThrough = j.paged.LastSequence()
+	}
 	switch {
 	case j.file == nil:
 		result.Reason = "journal-closed"
 	case j.problem != nil:
 		result.Reason = "journal-write-unavailable"
+	case j.pageProblem != nil:
+		// The legacy journal remains the source of truth; report the derived
+		// paged view as degraded without taking the proxy out of service.
+		result.Reason = "paged-store-unavailable"
 	}
 	return result
 }

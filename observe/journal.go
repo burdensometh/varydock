@@ -17,14 +17,16 @@ const maxEventSize = 256 << 10
 const maxRecent = 512
 
 type Journal struct {
-	mu      sync.Mutex
-	file    *os.File
-	path    string
-	next    uint64
-	recent  []Event
-	start   int
-	problem error
-	counts  Counter
+	mu          sync.Mutex
+	file        *os.File
+	path        string
+	next        uint64
+	recent      []Event
+	start       int
+	problem     error
+	pageProblem error
+	paged       *PagedStore
+	counts      Counter
 }
 
 func JournalPath(root string) string {
@@ -51,6 +53,20 @@ func Open(root string) (*Journal, error) {
 		f.Close()
 		return nil, err
 	}
+	// The paged store is a derived view of the legacy journal: backfill any
+	// history missing after a crash, then receive live events via dual write.
+	// It is never allowed to take the authoritative legacy journal offline:
+	// corruption here degrades pagination while reports keep working, and the
+	// next successful Open rebuilds the view from the journal.
+	paged, pagedErr := OpenPaged(root)
+	if pagedErr == nil {
+		if _, pagedErr = paged.BackfillLegacy(path); pagedErr != nil {
+			_ = paged.Close()
+			paged = nil
+		}
+	}
+	j.paged = paged
+	j.pageProblem = pagedErr
 	return j, nil
 }
 
@@ -86,6 +102,15 @@ func (j *Journal) Append(event Event) (Event, error) {
 		return Event{}, err
 	}
 	j.record(event)
+	// A paged-store failure never loses the event: it remains in the legacy
+	// journal and is re-copied on the next Open.
+	if j.paged != nil {
+		if err := j.paged.Append(cloneEvent(event)); err != nil {
+			j.pageProblem = err
+		}
+	} else if j.pageProblem == nil {
+		j.pageProblem = errors.New("paged event store is unavailable")
+	}
 	return cloneEvent(event), nil
 }
 
@@ -123,14 +148,37 @@ func (j *Journal) Report(filter Filter) (Report, error) {
 	return ReadReport(j.path, filter)
 }
 
+// Page reads one stable, sequence-ordered slice of the full event history.
+// Cursors remain valid across segment rotation, migration and process
+// restarts; events appended after a traversal began are left for the next one.
+func (j *Journal) Page(cursor *string, limit int) (Page, error) {
+	j.mu.Lock()
+	paged := j.paged
+	problem := j.pageProblem
+	j.mu.Unlock()
+	if paged == nil {
+		return Page{}, fmt.Errorf("paged event store unavailable: %w", problem)
+	}
+	return paged.ReadPage(cursor, limit)
+}
+
+func (j *Journal) PageProblem() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.pageProblem
+}
+
 func (j *Journal) Close() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.file == nil {
-		return nil
+	var err error
+	if j.file != nil {
+		err = j.file.Close()
+		j.file = nil
 	}
-	err := j.file.Close()
-	j.file = nil
+	if j.paged != nil {
+		err = errors.Join(err, j.paged.Close())
+	}
 	return err
 }
 

@@ -33,12 +33,15 @@ To load serve options from a file, pass `serve -config settings.json`. JSON fiel
 
 `events.v1.jsonl` records request outcomes, the selected and delivered generations, logical origin attempts, measured connection times and publication receipts. Sequence numbers continue on reopen. Use the admin listener only from the same trusted local environment as the proxy. Requests and stored metadata can contain application data.
 
+The derived `events/` store holds the same events in size-bounded, sequence-ordered JSONL segments (`events/segments/`) with an `index.json` map, plus an advisory `legacy.json` migration marker. It is rebuilt from `events.v1.jsonl` on demand, so the native journal remains the source of truth for sequence numbers and reports. A paged-store fault never blocks journal appends: the event stays in `events.v1.jsonl` and is re-copied on the next reopen, while `/v1/report` keeps working throughout.
+
 | Entry point | Result |
 | --- | --- |
 | `GET /v1/health` | Journal readiness and latest synced sequence |
 | `GET /v1/status` | Cache and request counters |
 | `GET /v1/storage?target=/page` | Current representation inventory, Age and policy |
 | `GET /v1/events?limit=20` | Recent v1 events |
+| `GET /v1/events/page?limit=20&cursor=…` | Stable sequence-ordered event pages |
 | `GET /v1/report?target=/page` | Aggregated outcomes, attempts and transport time |
 | `varydock inspect -cache-dir ./var -objects` | Raw decoded v1 manifests and object list |
 | `varydock inventory -cache-dir ./var -disk` | Current age and estimated physical storage |
@@ -50,6 +53,14 @@ To load serve options from a file, pass `serve -config settings.json`. JSON fiel
 | `varydock collect -cache-dir ./var` | List unreachable objects. Pass `-apply` with the server stopped to remove them |
 
 For a consistent multi-file audit or inventory, stop the writer first. A checkpoint keeps the original manifest and journal encoding. Add `-retained` to include inactive objects. The checkpoint directory can itself be opened by `serve`.
+
+## Event pagination
+
+`GET /v1/events/page` pages the full event history, not just the recent ring buffer. Omit `cursor` to begin; the response carries `events`, `first_sequence`, `last_sequence`, `visible_through`, `remaining` and an opaque `next_cursor`. Pass that token unchanged to fetch the following page; an absent `next_cursor` ends the traversal. `limit` ranges from 1 to 512 and defaults to 50.
+
+- Pages are ordered by the journal sequence assigned before the event is synced, so distinct events sharing one timestamp — for example a refresh failure immediately followed by a hit — each appear exactly once and never swap places.
+- Each traversal is pinned to the sequences visible when it started. Events appended while a client is paging wait for that client's next traversal; replaying an already used cursor returns the same page and positions never move backwards.
+- Cursors survive segment rotation and process restarts. Migrating a pre-existing `events.v1.jsonl` preserves the original sequence numbers, can be interrupted and restarted at any point, and never modifies the native journal; `report`, `replay` and `audit` keep reading it directly.
 
 ## Test and demo
 

@@ -29,6 +29,7 @@ func (a Admin) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/status", a.status)
 	mux.HandleFunc("GET /v1/storage", a.storage)
 	mux.HandleFunc("GET /v1/events", a.events)
+	mux.HandleFunc("GET /v1/events/page", a.eventPage)
 	mux.HandleFunc("GET /v1/report", a.report)
 	mux.HandleFunc("GET /v1/clock", a.clock)
 	if a.Faults != nil {
@@ -76,6 +77,28 @@ func (a Admin) events(w http.ResponseWriter, r *http.Request) {
 		limit = n
 	}
 	writeJSON(w, http.StatusOK, a.Journal.Recent(limit))
+}
+
+func (a Admin) eventPage(w http.ResponseWriter, r *http.Request) {
+	limit := defaultPageLimit
+	if s := r.URL.Query().Get("limit"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 1 || n > maxPageLimit {
+			writeProblem(w, http.StatusBadRequest, "limit must be between 1 and 512")
+			return
+		}
+		limit = n
+	}
+	var cursor *string
+	if token := r.URL.Query().Get("cursor"); token != "" {
+		cursor = &token
+	}
+	page, err := a.Journal.Page(cursor, limit)
+	if err != nil {
+		writeProblem(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (a Admin) report(w http.ResponseWriter, r *http.Request) {
