@@ -55,9 +55,16 @@ func (c *Cache) Publish(ctx context.Context, view View, change Change, body []by
 		(current != nil && len(current.data.Records) == 0 && current.data.Revision != view.revision()) {
 		return c.conflict()
 	}
+	switching := false
 	if current != nil && len(current.data.Records) > 0 &&
 		!current.data.Records[0].Identity.SameNames(change.Identity.FieldNames()) {
-		return Receipt{}, ErrModeChanged
+		// A Vary field-set switch is only accepted from a publication whose
+		// view still observes the previous revision. A later switch or an old
+		// mode response that returns after the switch cannot re-enter it.
+		if current.data.Revision != view.revision() {
+			return c.modeChanged()
+		}
+		switching = true
 	}
 	revision, err := nextRevision(current)
 	if err != nil {
@@ -74,7 +81,14 @@ func (c *Cache) Publish(ctx context.Context, view View, change Change, body []by
 	if err != nil {
 		return Receipt{}, err
 	}
-	receipt, err := c.commit(ctx, current, view.Resource, revision, &record, "publish")
+	// On a mode switch the new manifest starts from an empty base so the body
+	// and the new field set become visible together and every old record stops
+	// participating in selection in the same atomic replacement.
+	base := current
+	if switching {
+		base = nil
+	}
+	receipt, err := c.commit(ctx, base, view.Resource, revision, &record, "publish")
 	if receipt.Revision == 0 && created {
 		err = errors.Join(err, c.removeUnreferencedObject(ref))
 	}
@@ -175,6 +189,14 @@ func (c *Cache) Remove(ctx context.Context, view View) (Receipt, error) {
 func (c *Cache) conflict() (Receipt, error) {
 	c.stats.conflicts.Add(1)
 	return Receipt{}, ErrConflict
+}
+
+// modeChanged rejects a response whose Vary field set no longer matches the
+// resource's active mode without modifying the stored state, so a late old
+// mode response can never re-enable the retired field set.
+func (c *Cache) modeChanged() (Receipt, error) {
+	c.stats.conflicts.Add(1)
+	return Receipt{}, ErrModeChanged
 }
 
 func (c *Cache) newRecord(change Change, ref Object, revision uint64) Record {

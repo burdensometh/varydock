@@ -122,8 +122,9 @@ func (p *Proxy) deliverOrigin(t *transaction, origin upstream.Response, evaluate
 func (p *Proxy) publishFailure(t *transaction, err error) {
 	switch {
 	case errors.Is(err, store.ErrModeChanged):
-		t.note("vary-mode-changed")
-		p.retire(t)
+		// The resource already serves a newer Vary field set. Drop the late
+		// old mode response; retiring now would erase the active new mode.
+		t.note("vary-mode-stale")
 	case errors.Is(err, store.ErrConflict):
 		t.note("publish-conflict")
 	case errors.Is(err, store.ErrTooLarge):
