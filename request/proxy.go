@@ -68,6 +68,7 @@ type response struct {
 	status    int
 	header    http.Header
 	body      []byte
+	stream    *store.Lease
 	outcome   observe.Outcome
 	delivered *store.Record
 	failure   string
@@ -135,9 +136,9 @@ func (p *Proxy) resolve(t *transaction) response {
 	case policy.ModeUnavailable:
 		return problem(http.StatusGatewayTimeout, observe.Unavailable, "only-if-cached", "no reusable cached response")
 	case policy.ModeUse:
-		body, err := p.readBody(in.Method, *t.view.Record)
+		lease, err := p.leaseBody(in.Method, *t.view.Record)
 		if err == nil {
-			return p.cached(t, *t.view.Record, body, observe.Hit)
+			return p.cached(t, *t.view.Record, lease, observe.Hit)
 		}
 		t.note("cached-body-unavailable")
 		if in.rules.OnlyCached {
@@ -149,9 +150,13 @@ func (p *Proxy) resolve(t *transaction) response {
 	}
 }
 
-func (p *Proxy) readBody(method string, record store.Record) ([]byte, error) {
+// leaseBody pins the selected object for the duration of the response, so a
+// refresh or collection cannot mix another generation's bytes into the body.
+// A GET lease is fully verified before any success status is sent; a HEAD
+// only checks that the body is present, as before.
+func (p *Proxy) leaseBody(method string, record store.Record) (*store.Lease, error) {
 	if method != http.MethodHead {
-		return p.cache.Read(record)
+		return p.cache.PinVerified(record)
 	}
 	lease, err := p.cache.Pin(record)
 	if err != nil {

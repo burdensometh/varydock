@@ -10,6 +10,10 @@ import (
 	"path/filepath"
 )
 
+// streamBufferBytes bounds the heap a single body stream can use, so the
+// peak extra memory of a cached response does not grow with the object size.
+const streamBufferBytes = 128 << 10
+
 type Lease struct {
 	file  *os.File
 	ref   Object
@@ -58,6 +62,47 @@ func (l *Lease) Verify() error {
 	return nil
 }
 
+// WriteTo streams the verified body through a fixed-size buffer. The lease's
+// open file pins the selected generation's bytes for the whole write: object
+// files are replaced only by atomic rename, so a concurrent refresh or
+// collection cannot change what this lease reads.
+func (l *Lease) WriteTo(w io.Writer) (written int64, err error) {
+	defer func() {
+		if l.count != nil {
+			l.count.bodyBytes.Add(uint64(written))
+		}
+	}()
+	size := int64(streamBufferBytes)
+	if l.ref.Bytes < size {
+		size = l.ref.Bytes
+	}
+	buffer := make([]byte, size)
+	reader := io.NewSectionReader(l.file, 0, l.ref.Bytes)
+	for {
+		n, readErr := reader.Read(buffer)
+		if n > 0 {
+			count, writeErr := w.Write(buffer[:n])
+			written += int64(count)
+			if writeErr != nil {
+				return written, writeErr
+			}
+			if count != n {
+				return written, io.ErrShortWrite
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return written, readErr
+		}
+	}
+	if written != l.ref.Bytes {
+		return written, fmt.Errorf("%w: %s: incomplete body stream", ErrCorrupt, l.ref.SHA256)
+	}
+	return written, nil
+}
+
 func (c *Cache) Pin(record Record) (*Lease, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -71,6 +116,22 @@ func (c *Cache) Pin(record Record) (*Lease, error) {
 	}
 	c.stats.bodyOpens.Add(1)
 	lease.count = &c.stats
+	return lease, nil
+}
+
+// PinVerified pins the record's object and verifies the whole body before
+// returning, so a success status can be sent before the body is streamed.
+// Verification failures count as read failures, matching a buffered Read.
+func (c *Cache) PinVerified(record Record) (*Lease, error) {
+	lease, err := c.Pin(record)
+	if err != nil {
+		return nil, err
+	}
+	if err := lease.Verify(); err != nil {
+		c.stats.readFailures.Add(1)
+		lease.Close()
+		return nil, err
+	}
 	return lease, nil
 }
 

@@ -44,7 +44,7 @@ func (p *Proxy) confirm(t *transaction, validator policy.Validator, origin upstr
 		t.note(string(merge.Decision))
 		return p.fetch(t, policy.Validator{}, true)
 	}
-	body, err := p.cache.Read(old)
+	lease, err := p.leaseBody(in.Method, old)
 	if err != nil {
 		t.note("validated-body-unavailable")
 		return p.fetch(t, policy.Validator{}, true)
@@ -53,15 +53,16 @@ func (p *Proxy) confirm(t *transaction, validator policy.Validator, origin upstr
 	result.Timing = origin.Timing
 	result.Header = merge.Header
 	if in.rules.NoWrite {
-		return p.cached(t, result, body, observe.Revalidated)
+		return p.cached(t, result, lease, observe.Revalidated)
 	}
 	receipt, err := p.cache.Refresh(in.Context(), t.view, merge.Header, origin.Timing)
 	t.publication("refresh", receipt)
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			t.note("refresh-conflict")
-			return p.cached(t, result, body, observe.Revalidated)
+			return p.cached(t, result, lease, observe.Revalidated)
 		}
+		lease.Close()
 		if in.Context().Err() != nil {
 			return canceled()
 		}
@@ -69,7 +70,7 @@ func (p *Proxy) confirm(t *transaction, validator policy.Validator, origin upstr
 		p.log.Warn("store refresh", "target", in.resource.Target, "error", err)
 		return problem(http.StatusBadGateway, observe.Failure, "refresh-store-error", "cache could not confirm the new metadata")
 	}
-	return p.cached(t, *receipt.Record, body, observe.Revalidated)
+	return p.cached(t, *receipt.Record, lease, observe.Revalidated)
 }
 
 func (p *Proxy) deliverOrigin(t *transaction, origin upstream.Response, evaluateClient bool) response {

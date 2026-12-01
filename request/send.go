@@ -11,12 +11,12 @@ import (
 
 const responseLabel = "X-Varydock-Cache"
 
-func (p *Proxy) cached(t *transaction, record store.Record, body []byte, outcome observe.Outcome) response {
+func (p *Proxy) cached(t *transaction, record store.Record, lease *store.Lease, outcome observe.Outcome) response {
 	headers := record.Header.Clone()
 	headers.Set("Age", strconv.FormatInt(policy.CurrentAge(headers, record.Timing, p.now()).Seconds, 10))
 	headers.Set("Content-Length", strconv.FormatInt(record.Object.Bytes, 10))
 	return clientResult(t.input, response{
-		status: http.StatusOK, header: headers, body: body,
+		status: http.StatusOK, header: headers, stream: lease,
 		outcome: outcome, delivered: &record,
 	}, true)
 }
@@ -52,6 +52,12 @@ func canceled() response {
 }
 
 func (p *Proxy) finish(w http.ResponseWriter, t *transaction, result response) {
+	if result.stream != nil {
+		// The lease pins the delivered generation's object until the body is
+		// sent or the response is dropped. The receiver is captured now, so a
+		// canceled result below cannot leak the file.
+		defer result.stream.Close()
+	}
 	if t.input.Context().Err() != nil {
 		result = canceled()
 	}
@@ -81,11 +87,18 @@ func send(w http.ResponseWriter, method string, result response) (int, error) {
 	switch {
 	case result.status == http.StatusNotModified || result.status == http.StatusNoContent:
 		w.Header().Del("Content-Length")
-	case method != http.MethodHead:
+	case method != http.MethodHead && result.stream == nil:
 		w.Header().Set("Content-Length", strconv.Itoa(len(result.body)))
 	}
 	w.WriteHeader(result.status)
-	if method == http.MethodHead || result.status == http.StatusNotModified || result.status == http.StatusNoContent || len(result.body) == 0 {
+	if method == http.MethodHead || result.status == http.StatusNotModified || result.status == http.StatusNoContent {
+		return 0, nil
+	}
+	if result.stream != nil {
+		written, err := result.stream.WriteTo(w)
+		return int(written), err
+	}
+	if len(result.body) == 0 {
 		return 0, nil
 	}
 	return w.Write(result.body)
