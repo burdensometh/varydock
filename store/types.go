@@ -68,6 +68,18 @@ type Record struct {
 	Timing     policy.Timing    `json:"timing"`
 	Object     Object           `json:"object"`
 	Published  time.Time        `json:"published"`
+	// Status is the stored response status. A zero value is the v1 encoding
+	// for a 200 response, which manifests written before error caching omit.
+	Status int `json:"status,omitempty"`
+}
+
+// StatusCode returns the stored response status, treating the v1 zero value as
+// 200 so older manifests continue to describe successful representations.
+func (r Record) StatusCode() int {
+	if r.Status == 0 {
+		return http.StatusOK
+	}
+	return r.Status
 }
 
 func (r Record) clone() Record {
@@ -79,6 +91,11 @@ func (r Record) clone() Record {
 func (r Record) validate() error {
 	if r.Generation == 0 || !r.Timing.Valid() || r.Published.IsZero() || r.Published.Before(r.Timing.Received) {
 		return fmt.Errorf("%w: invalid representation generation or timing", ErrCorrupt)
+	}
+	switch r.Status {
+	case 0, http.StatusOK, http.StatusNotFound, http.StatusGone:
+	default:
+		return fmt.Errorf("%w: unsupported stored response status %d", ErrCorrupt, r.Status)
 	}
 	if err := r.Identity.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", ErrCorrupt, err)

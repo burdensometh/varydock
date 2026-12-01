@@ -71,6 +71,17 @@ func Rules(method string, headers http.Header) RequestRules {
 type Representation struct {
 	Header http.Header
 	Timing Timing
+	// Status is the stored response status. A zero value is the v1 encoding
+	// for a 200 response, which older manifests omit.
+	Status int
+}
+
+// Code returns the stored response status, treating the v1 zero value as 200.
+func (r Representation) Code() int {
+	if r.Status == 0 {
+		return http.StatusOK
+	}
+	return r.Status
 }
 
 func Decide(method string, rules RequestRules, rep *Representation, now time.Time) Decision {
@@ -89,14 +100,20 @@ func Decide(method string, rules RequestRules, rep *Representation, now time.Tim
 	}
 
 	d := ParseDirectives(rep.Header)
-	limit, _ := lifetime(rep.Header, rep.Timing, d)
+	limit, explicitlyFresh := lifetime(rep.Header, rep.Timing, d)
 	age := CurrentAge(rep.Header, rep.Timing, now)
 	decision := Decision{Age: age, Limit: limit}
+	// A stored 404 or 410 only exists because it carried an explicit shared
+	// lifetime. Without that lifetime it could not have been stored, so treat
+	// it as stale and confirm with the origin.
+	errorResponse := rep.Code() != http.StatusOK
 	switch {
 	case rules.Force:
 		decision.Reason = ReasonForce
 	case d.Has("no-cache"):
 		decision.Reason = ReasonResponseRecheck
+	case errorResponse && !explicitlyFresh:
+		decision.Reason = ReasonStale
 	case age.Seconds >= limit:
 		decision.Reason = ReasonStale
 	default:
@@ -111,7 +128,9 @@ func Decide(method string, rules RequestRules, rep *Representation, now time.Tim
 		return decision
 	}
 	decision.Mode = ModeFetch
-	if method == http.MethodGet {
+	// A cached error is always refetched in full: the origin decides whether it
+	// still exists, and a conditional request could turn it into a 304.
+	if method == http.MethodGet && !errorResponse {
 		decision.Validator = FromHeaders(rep.Header)
 		if decision.Validator.Available() {
 			decision.Mode = ModeValidate
@@ -121,7 +140,7 @@ func Decide(method string, rules RequestRules, rep *Representation, now time.Tim
 }
 
 func ResponseEligible(status int, headers http.Header, timing Timing) bool {
-	if status != http.StatusOK || len(headers.Values("Set-Cookie")) != 0 || len(headers.Values("Content-Range")) != 0 {
+	if !storableStatus(status) || len(headers.Values("Set-Cookie")) != 0 || len(headers.Values("Content-Range")) != 0 {
 		return false
 	}
 	d := ParseDirectives(headers)
@@ -129,7 +148,16 @@ func ResponseEligible(status int, headers http.Header, timing Timing) bool {
 		return false
 	}
 	_, explicitlyFresh := lifetime(headers, timing, d)
+	if status != http.StatusOK {
+		// Negative responses are only stored when the origin grants an
+		// explicit shared lifetime; there is no heuristic freshness.
+		return explicitlyFresh
+	}
 	return explicitlyFresh || FromHeaders(headers).Available()
+}
+
+func storableStatus(status int) bool {
+	return status == http.StatusOK || status == http.StatusNotFound || status == http.StatusGone
 }
 
 // Continuous asks whether the changed header policy can still reside in the

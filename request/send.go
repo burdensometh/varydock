@@ -16,12 +16,14 @@ func (p *Proxy) cached(t *transaction, record store.Record, body []byte, outcome
 	headers.Set("Age", strconv.FormatInt(policy.CurrentAge(headers, record.Timing, p.now()).Seconds, 10))
 	headers.Set("Content-Length", strconv.FormatInt(record.Object.Bytes, 10))
 	return clientResult(t.input, response{
-		status: http.StatusOK, header: headers, body: body,
+		status: record.StatusCode(), header: headers, body: body,
 		outcome: outcome, delivered: &record,
 	}, true)
 }
 
 func clientResult(in incoming, r response, evaluate bool) response {
+	// A cached 404 or 410 keeps its status and body even when the client sent
+	// a validator that would match: only a stored 200 can answer 304.
 	if evaluate && r.status == http.StatusOK && policy.NotModified(in.Header, r.header) {
 		r.status = http.StatusNotModified
 		r.body = nil

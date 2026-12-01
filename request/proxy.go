@@ -125,7 +125,7 @@ func (p *Proxy) resolve(t *transaction) response {
 	}
 	var rep *policy.Representation
 	if record := t.view.Record; record != nil {
-		rep = &policy.Representation{Header: record.Header, Timing: record.Timing}
+		rep = &policy.Representation{Header: record.Header, Timing: record.Timing, Status: record.StatusCode()}
 	}
 	decision := policy.Decide(in.Method, in.rules, rep, t.event.At)
 	t.event.Decision = decision
@@ -145,6 +145,12 @@ func (p *Proxy) resolve(t *transaction) response {
 		}
 		return p.fetch(t, policy.Validator{}, true)
 	default:
+		if in.Method == http.MethodGet && t.view.Record != nil && t.view.Record.StatusCode() != http.StatusOK {
+			// A stale 404 or 410 is refetched in full rather than validated:
+			// the origin must state whether the resource is still absent or
+			// available again, so client conditionals are not forwarded.
+			return p.fetch(t, policy.Validator{}, true)
+		}
 		return p.fetch(t, decision.Validator, false)
 	}
 }

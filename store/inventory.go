@@ -42,6 +42,7 @@ type InventoryVariant struct {
 	Key        string          `json:"key"`
 	Generation uint64          `json:"generation"`
 	Vary       []string        `json:"vary"`
+	Status     int             `json:"status"`
 	Published  time.Time       `json:"published"`
 	Object     Object          `json:"object"`
 	Fresh      bool            `json:"fresh"`
@@ -85,11 +86,11 @@ func inventoryAt(manifests []Manifest, now time.Time) Inventory {
 		r := InventoryResource{Resource: m.Resource, ResourceKey: m.Resource.Key(),
 			Revision: m.Revision, Variants: []InventoryVariant{}}
 		for _, row := range m.Records {
-			rep := policy.Representation{Header: row.Header, Timing: row.Timing}
+			rep := policy.Representation{Header: row.Header, Timing: row.Timing, Status: row.StatusCode()}
 			d := policy.Decide(http.MethodGet, policy.RequestRules{}, &rep, now)
 			r.Variants = append(r.Variants, InventoryVariant{
 				Key: row.Identity.Key, Generation: row.Generation, Vary: row.Identity.FieldNames(),
-				Published: row.Published, Object: row.Object, Fresh: d.Mode == policy.ModeUse, Decision: d,
+				Status: row.StatusCode(), Published: row.Published, Object: row.Object, Fresh: d.Mode == policy.ModeUse, Decision: d,
 			})
 			r.AgeLimit = max(r.AgeLimit, d.Limit)
 			r.Bytes += row.Object.Bytes

@@ -36,7 +36,7 @@ func cacheStatus(t *transaction, r response, now time.Time) string {
 		}
 	}
 	if r.delivered != nil {
-		rep := policy.Representation{Header: r.delivered.Header, Timing: r.delivered.Timing}
+		rep := policy.Representation{Header: r.delivered.Header, Timing: r.delivered.Timing, Status: r.delivered.StatusCode()}
 		d := policy.Decide(http.MethodGet, policy.RequestRules{}, &rep, now)
 		status.WriteString("; ttl=")
 		status.WriteString(strconv.FormatInt(d.Limit-d.Age.Seconds, 10))

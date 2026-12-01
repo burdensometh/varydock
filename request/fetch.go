@@ -85,9 +85,18 @@ func (p *Proxy) deliverOrigin(t *transaction, origin upstream.Response, evaluate
 	if in.rules.Bypass || in.Method != http.MethodGet || in.rules.NoWrite {
 		return clientResult(in, r, evaluateClient)
 	}
-	if origin.Status != http.StatusOK {
-		if origin.Status == http.StatusNotFound || origin.Status == http.StatusGone {
+	if !policy.ResponseEligible(origin.Status, origin.Header, origin.Timing) {
+		switch origin.Status {
+		case http.StatusOK:
 			p.remove(t)
+			t.note("response-not-stored")
+			return clientResult(in, r, evaluateClient)
+		case http.StatusNotFound, http.StatusGone:
+			// A 404 or 410 without an explicit shared lifetime is not stored;
+			// any older variant this request matched is now superseded.
+			if t.view.Record != nil {
+				p.remove(t)
+			}
 		}
 		return r
 	}
@@ -99,13 +108,8 @@ func (p *Proxy) deliverOrigin(t *transaction, origin upstream.Response, evaluate
 		t.note("unusable-vary")
 		return clientResult(in, r, evaluateClient)
 	}
-	if !policy.ResponseEligible(origin.Status, origin.Header, origin.Timing) {
-		p.remove(t)
-		t.note("response-not-stored")
-		return clientResult(in, r, evaluateClient)
-	}
 	receipt, err := p.cache.Publish(in.Context(), t.view, store.Change{
-		Identity: id, Header: origin.Header, Timing: origin.Timing,
+		Identity: id, Status: origin.Status, Header: origin.Header, Timing: origin.Timing,
 	}, origin.Body)
 	t.publication("publish", receipt)
 	if err == nil {

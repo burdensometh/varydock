@@ -14,6 +14,7 @@ import (
 
 type Change struct {
 	Identity variant.Identity
+	Status   int
 	Header   http.Header
 	Timing   policy.Timing
 }
@@ -105,7 +106,7 @@ func (c *Cache) Refresh(ctx context.Context, view View, headers http.Header, tim
 	if err != nil {
 		return Receipt{}, err
 	}
-	r := c.newRecord(Change{Identity: persisted.Identity, Header: headers, Timing: timing}, persisted.Object, revision)
+	r := c.newRecord(Change{Identity: persisted.Identity, Status: persisted.StatusCode(), Header: headers, Timing: timing}, persisted.Object, revision)
 	receipt, err := c.commit(ctx, current, view.Resource, revision, &r, "refresh")
 	if receipt.Revision != 0 {
 		c.stats.metadataUpdates.Add(1)
@@ -178,9 +179,14 @@ func (c *Cache) conflict() (Receipt, error) {
 }
 
 func (c *Cache) newRecord(change Change, ref Object, revision uint64) Record {
+	status := change.Status
+	if status == http.StatusOK {
+		// Keep the compact legacy encoding for the common successful record.
+		status = 0
+	}
 	return Record{
 		Identity: change.Identity.Clone(), Generation: revision, Object: ref,
-		Header: change.Header.Clone(), Timing: change.Timing,
+		Header: change.Header.Clone(), Timing: change.Timing, Status: status,
 		Published: maxTime(c.now().UTC(), change.Timing.Received),
 	}
 }
