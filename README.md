@@ -31,6 +31,8 @@ To load serve options from a file, pass `serve -config settings.json`. JSON fiel
 
 `manifests/` contains revisioned JSON files keyed by origin and request target. Each active record includes the ordered Vary selection values, received response headers and times, and a SHA-256 body reference. `objects/` contains the actual response bytes by digest. A body is synced before the new manifest is published by atomic replacement. An origin 304 can publish a new generation using the same object. A previous body can remain on disk until collection.
 
+New bodies and 304 metadata updates commit through the same contract. Each write is conflict-checked against the representation generation it read, so independent variants stay writable. A write is *uncommitted* until the new manifest atomically replaces the old one, *persisted* once the replacement is synced, and *delivered* once the request event recording it reaches the journal. A process exit before the replacement leaves no commit; an exit after it but before the journal write leaves a persisted commit that no log marks as delivered. The audit finds such commits and lists them under `undelivered_commits` without counting them as delivered and without treating them as corruption.
+
 `events.v1.jsonl` records request outcomes, the selected and delivered generations, logical origin attempts, measured connection times and publication receipts. Sequence numbers continue on reopen. Use the admin listener only from the same trusted local environment as the proxy. Requests and stored metadata can contain application data.
 
 | Entry point | Result |
@@ -42,7 +44,7 @@ To load serve options from a file, pass `serve -config settings.json`. JSON fiel
 | `GET /v1/report?target=/page` | Aggregated outcomes, attempts and transport time |
 | `varydock inspect -cache-dir ./var -objects` | Raw decoded v1 manifests and object list |
 | `varydock inventory -cache-dir ./var -disk` | Current age and estimated physical storage |
-| `varydock audit -cache-dir ./var` | Cross-check manifests, objects and journal. Issues exit with status 3 |
+| `varydock audit -cache-dir ./var` | Cross-check manifests, objects and journal, and classify commits as delivered or undelivered. Issues exit with status 3 |
 | `varydock report -cache-dir ./var` | Offline summary from the native v1 event journal |
 | `varydock replay -cache-dir ./var` | Offline decision and outcome summaries |
 | `varydock checkpoint -cache-dir ./var -out ./saved` | Snapshot a stopped writer's active v1 state and journal |
@@ -60,6 +62,6 @@ go test -run '^$' -bench 'Benchmark(HotRevalidate|WideVariantHit|LargeObject)$' 
 python3 examples/demo.py --binary /tmp/varydock --out /tmp/varydock-demo
 ```
 
-The demo uses a loopback origin, writes native v1 files, interrupts a single publication before its manifest is replaced, then reopens the same cache with a second proxy process. It also exercises an origin byte range. Use a new output directory per run.
+The demo uses a loopback origin, writes native v1 files, interrupts a single publication before its manifest is replaced, then reopens the same cache with a second proxy process. It also kills a proxy after a publication is persisted but before its request event is journaled, then reopens and audits the undelivered commit. It also exercises an origin byte range. Use a new output directory per run.
 
 The optional `-controls` switch enables the separate admin listener's fixture operations. Start with an RFC3339 `-clock` and advance it with `POST /v1/clock` and JSON `{"advance_seconds":35}`. Arm a one-shot local fault with `POST /v1/fault` and JSON `{"point":"before-manifest","action":"fail","kind":"refresh","target":"/page"}`. The action can also be `pause`. Read the armed or reached point with GET and release it with DELETE. `POST /v1/collect` accepts `{"apply":false}` for a preview or `true` to collect unreachable bodies.

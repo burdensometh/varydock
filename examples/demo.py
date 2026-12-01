@@ -12,6 +12,7 @@ import select
 import signal
 import subprocess
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -133,6 +134,54 @@ def command(binary, out, output, *args):
         subprocess.run(action, stdout=handle, check=True)
 
 
+def kill_after_persist(binary, state, origin, out, target, clock):
+    """Pause a publication after its manifest is durable, then SIGKILL the
+    proxy so the request event is never journaled."""
+    failure = {"point": "after-manifest", "action": "pause", "kind": "publish", "target": target}
+    argv = [
+        str(binary), "serve", "-origin", origin, "-cache-dir", str(state),
+        "-listen", "127.0.0.1:0", "-admin", "127.0.0.1:0", "-controls",
+        "-clock", clock.isoformat(),
+    ]
+    with (out / "proxy-crash.stderr").open("wb") as stderr:
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=stderr)
+        try:
+            if not select.select([process.stdout], [], [], 10)[0]:
+                raise RuntimeError("proxy did not report listeners")
+            line = process.stdout.readline()
+            (out / "proxy-crash.ready.json").write_bytes(line)
+            addresses = json.loads(line)
+            web, admin = addresses["proxy"], addresses["admin"]
+            assert call(admin, "POST", "/v1/fault", data=failure)[0] == 202
+            interrupted = {}
+
+            def request():
+                try:
+                    call(web, "GET", target, headers={"Accept-Language": "en"})
+                except Exception as exc:  # the kill resets the paused exchange
+                    interrupted["error"] = type(exc).__name__
+
+            thread = threading.Thread(target=request, daemon=True)
+            thread.start()
+            for _ in range(200):
+                _, _, fact = call(admin, "GET", "/v1/fault")
+                if json.loads(fact).get("reached"):
+                    break
+                time.sleep(0.05)
+            else:
+                raise RuntimeError("publication did not reach the pause")
+            process.send_signal(signal.SIGKILL)
+            process.wait(timeout=12)
+            thread.join(timeout=5)
+            assert "error" in interrupted, "the paused response was delivered"
+            print(json.dumps({"killed": target, "client": interrupted["error"]}), flush=True)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=12)
+            process.stdout.close()
+
+
 def run(binary, out):
     state = out / "state-v1"
     en = {"Accept-Language": "en"}
@@ -179,13 +228,32 @@ def run(binary, out):
                 check(web, "GET", "/welcome", 200, "REVALIDATED", b"VaryDock FRA\n", fr)
                 _, _, active = call(addresses["admin"], "GET", "/v1/status")
                 (out / "status-read.json").write_bytes(active)
+
+            # Persist a publication, then kill the proxy before the request
+            # log can record the delivery.
+            stateful.set_time(40)
+            kill_after_persist(binary, state, origin, out, "/crash", START + timedelta(seconds=40))
+
+            with proxy(binary, state, origin, out, "reopen", START + timedelta(seconds=41)) as addresses:
+                web = addresses["proxy"]
+                # The persisted commit answers even though its delivery was
+                # never logged.
+                response = check(web, "GET", "/crash", 200, "HIT", b"VaryDock ENG\n", en)
+                assert response["age"] == "1"
+
+            command(binary, out, "audit-crash.json", "audit", "-cache-dir", str(state))
+            crash_audit = json.loads((out / "audit-crash.json").read_bytes())
+            undelivered = crash_audit["undelivered_commits"]
+            assert [c["resource"]["target"] for c in undelivered] == ["/crash"], undelivered
+            assert undelivered[0]["revision"] == 1, undelivered
+            assert crash_audit["delivered_commits"] == 2, crash_audit
         finally:
             server.shutdown()
             thread.join(timeout=5)
 
     (out / "origin-requests.json").write_text(json.dumps(stateful.visits, indent=2) + "\n")
-    assert len(stateful.visits) == 7
-    assert [v[3] != "" for v in stateful.visits] == [False] * 4 + [True] * 3
+    assert len(stateful.visits) == 8
+    assert [v[3] != "" for v in stateful.visits] == [False] * 4 + [True] * 3 + [False]
     command(binary, out, "inspect-read.json", "inspect", "-cache-dir", str(state), "-objects")
     command(binary, out, "audit-read.json", "audit", "-cache-dir", str(state))
     command(binary, out, "inventory-read.json", "inventory", "-cache-dir", str(state), "-disk",

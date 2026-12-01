@@ -18,6 +18,16 @@ type Issue struct {
 	Detail     string `json:"detail"`
 }
 
+// Commit is a persisted manifest revision. A commit counts as delivered
+// once the request journal records its publication. A process that exits
+// after persisting but before that journal write leaves the commit on disk
+// with no delivery record; the audit reports it as undelivered rather than
+// delivered, and never as corruption.
+type Commit struct {
+	Resource store.Resource `json:"resource"`
+	Revision uint64         `json:"revision"`
+}
+
 type Audit struct {
 	Format               int            `json:"format"`
 	Manifests            int            `json:"manifests"`
@@ -25,6 +35,8 @@ type Audit struct {
 	Objects              int            `json:"object_files"`
 	Checked              int            `json:"checked_objects"`
 	Events               uint64         `json:"events"`
+	DeliveredCommits     int            `json:"delivered_commits"`
+	UndeliveredCommits   []Commit       `json:"undelivered_commits"`
 	RetainedGenerations  int            `json:"retained_generations"`
 	CollectedGenerations int            `json:"collected_generations"`
 	PendingFiles         []string       `json:"pending_files"`
@@ -38,7 +50,8 @@ type generationKey struct {
 }
 
 func Reconcile(root string) (Audit, error) {
-	result := Audit{Format: store.FormatVersion, Issues: []Issue{}, UnreferencedObjects: []store.Object{}}
+	result := Audit{Format: store.FormatVersion, Issues: []Issue{},
+		UndeliveredCommits: []Commit{}, UnreferencedObjects: []store.Object{}}
 	disk, err := store.Inspect(root)
 	if err != nil {
 		return result, err
@@ -89,8 +102,12 @@ func Reconcile(root string) (Audit, error) {
 		}
 	}
 	history := make(map[generationKey]Subject)
+	publications := make(map[generationKey]struct{})
 	err = ReadEvents(JournalPath(root), func(e Event) error {
 		result.Events++
+		if e.Publication != nil {
+			publications[generationKey{e.Resource.Key(), e.Publication.Revision}] = struct{}{}
+		}
 		for _, subject := range []*Subject{e.Selected, e.Delivered} {
 			if subject == nil {
 				continue
@@ -123,6 +140,29 @@ func Reconcile(root string) (Audit, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return result, fmt.Errorf("read journal: %w", err)
 	}
+	// Classify each manifest's current revision against the journal's
+	// delivery records. A persisted commit whose publication never reached
+	// the request log — the process exited in between — is reported as
+	// undelivered, not as delivered and not as corruption.
+	for _, manifest := range manifests {
+		key := generationKey{manifest.Resource.Key(), manifest.Revision}
+		if _, ok := publications[key]; ok {
+			result.DeliveredCommits++
+			continue
+		}
+		result.UndeliveredCommits = append(result.UndeliveredCommits,
+			Commit{Resource: manifest.Resource, Revision: manifest.Revision})
+	}
+	sort.Slice(result.UndeliveredCommits, func(i, j int) bool {
+		a, b := result.UndeliveredCommits[i], result.UndeliveredCommits[j]
+		if a.Resource.Origin != b.Resource.Origin {
+			return a.Resource.Origin < b.Resource.Origin
+		}
+		if a.Resource.Target != b.Resource.Target {
+			return a.Resource.Target < b.Resource.Target
+		}
+		return a.Revision < b.Revision
+	})
 	sort.SliceStable(result.Issues, func(i, j int) bool {
 		a, b := result.Issues[i], result.Issues[j]
 		if a.Resource != b.Resource {

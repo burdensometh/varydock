@@ -188,11 +188,59 @@ func nextRevision(s *snapshot) (uint64, error) {
 	return s.data.Revision + 1, nil
 }
 
+// State is the persistence state a write request reached under the store's
+// single commit contract, which body publications and metadata-only
+// refreshes share.
+type State int
+
+const (
+	// Uncommitted means the write never replaced the manifest: the stored
+	// revision is unchanged and no commit exists.
+	Uncommitted State = iota
+	// Visible means the new manifest replaced the previous file but the
+	// directory sync did not confirm durability; a reopen may find either
+	// revision.
+	Visible
+	// Durable means the replacement is synced to stable storage. The
+	// request event recording the delivery is journaled only after the
+	// commit returns, so a process exit in between leaves a persisted
+	// commit that no request log ever marks as delivered.
+	Durable
+)
+
+func (s State) String() string {
+	switch s {
+	case Visible:
+		return "visible"
+	case Durable:
+		return "durable"
+	default:
+		return "uncommitted"
+	}
+}
+
+// Receipt is the outcome of a write request under the commit contract.
+// Revision is zero when the request left no commit. Durable reports whether
+// the commit's manifest replacement reached stable storage; the request
+// journal records the delivery separately, once the response is done.
 type Receipt struct {
 	ResourceKey string  `json:"resource_key"`
 	Revision    uint64  `json:"revision"`
 	Record      *Record `json:"record,omitempty"`
 	Durable     bool    `json:"durable"`
+}
+
+// State classifies how far the write request advanced through the commit
+// contract.
+func (r Receipt) State() State {
+	switch {
+	case r.Revision == 0:
+		return Uncommitted
+	case r.Durable:
+		return Durable
+	default:
+		return Visible
+	}
 }
 
 func digest(data []byte) string {

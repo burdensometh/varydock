@@ -51,8 +51,7 @@ func (c *Cache) Publish(ctx context.Context, view View, change Change, body []by
 		return Receipt{}, ErrClosed
 	}
 	current := c.current[key]
-	if generation(current, id) != view.generation(id) ||
-		(current != nil && len(current.data.Records) == 0 && current.data.Revision != view.revision()) {
+	if staleRead(current, view, id, view.generation(id)) {
 		return c.conflict()
 	}
 	if current != nil && len(current.data.Records) > 0 &&
@@ -97,7 +96,7 @@ func (c *Cache) Refresh(ctx context.Context, view View, headers http.Header, tim
 		return Receipt{}, ErrClosed
 	}
 	current := c.current[key]
-	if generation(current, old.Identity.Key) != old.Generation {
+	if staleRead(current, view, old.Identity.Key, old.Generation) {
 		return c.conflict()
 	}
 	persisted := current.data.Records[current.byKey[old.Identity.Key]]
@@ -177,6 +176,18 @@ func (c *Cache) conflict() (Receipt, error) {
 	return Receipt{}, ErrConflict
 }
 
+// staleRead reports whether the resource moved past the generation the
+// caller read for the variant: the persisted generation differs from the
+// read one, or an emptied manifest — which no longer carries per-variant
+// generations — changed revision since the view was taken. Variants the
+// caller never read stay writable.
+func staleRead(current *snapshot, view View, id string, read uint64) bool {
+	if generation(current, id) != read {
+		return true
+	}
+	return current != nil && len(current.data.Records) == 0 && current.data.Revision != view.revision()
+}
+
 func (c *Cache) newRecord(change Change, ref Object, revision uint64) Record {
 	return Record{
 		Identity: change.Identity.Clone(), Generation: revision, Object: ref,
@@ -192,6 +203,13 @@ func maxTime(a, b time.Time) time.Time {
 	return b
 }
 
+// commit is the single persistence contract behind every write kind. The
+// new manifest atomically replaces the old one (visible), the directory
+// sync confirms durability, and the caller journals the request event that
+// records the delivery only afterwards. A process exit before the
+// replacement leaves no commit; an exit after it but before the journal
+// write leaves a persisted commit that no request log marks as delivered,
+// which a reopen audit reports as undelivered.
 func (c *Cache) commit(ctx context.Context, current *snapshot, resource Resource, revision uint64, update *Record, kind string) (Receipt, error) {
 	next := Manifest{Version: FormatVersion, Resource: resource, Revision: revision, Records: []Record{}}
 	if current != nil {
