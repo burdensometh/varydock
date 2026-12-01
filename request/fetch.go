@@ -128,6 +128,8 @@ func (p *Proxy) publishFailure(t *transaction, err error) {
 		t.note("publish-conflict")
 	case errors.Is(err, store.ErrTooLarge):
 		t.note("object-size-limit")
+	case errors.Is(err, store.ErrCapacity):
+		t.note("total-capacity-limit")
 	default:
 		t.note("publish-store-error")
 		p.log.Warn("store publish", "target", t.input.resource.Target, "error", err)

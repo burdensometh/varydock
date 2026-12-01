@@ -32,6 +32,7 @@ type serveConfig struct {
 	objectLimit   int64
 	responseLimit int64
 	resourceLimit int64
+	totalLimit    int64
 	inflight      int
 	waiting       int
 	queueTimeout  time.Duration
@@ -54,6 +55,7 @@ func serveCommand(ctx context.Context, args []string, out, diagnostic io.Writer)
 	flags.Int64Var(&c.objectLimit, "max-object-bytes", store.DefaultObjectLimit, "largest persistable object")
 	flags.Int64Var(&c.responseLimit, "max-response-bytes", upstream.DefaultLimit, "largest accepted origin response")
 	flags.Int64Var(&c.resourceLimit, "max-resource-bytes", 0, "active bytes per resource, zero means unlimited")
+	flags.Int64Var(&c.totalLimit, "max-total-bytes", 0, "active body bytes across all resources, zero means unlimited")
 	flags.IntVar(&c.inflight, "max-inflight", 16, "maximum concurrent supported proxy requests")
 	flags.IntVar(&c.waiting, "max-waiting", 32, "maximum number of requests waiting for a slot")
 	flags.DurationVar(&c.queueTimeout, "queue-timeout", 2*time.Second, "maximum wait for a request slot")
@@ -68,7 +70,9 @@ func serveCommand(ctx context.Context, args []string, out, diagnostic io.Writer)
 	}
 	if c.origin == "" || c.root == "" || (c.controls && c.admin == "") ||
 		c.timeout <= 0 || c.writeTimeout <= 0 || c.shutdown <= 0 ||
-		c.objectLimit <= 0 || c.responseLimit < c.objectLimit || c.variants <= 0 {
+		c.objectLimit <= 0 || c.responseLimit < c.objectLimit || c.variants <= 0 ||
+		c.resourceLimit < 0 || c.resourceLimit > store.MaxResourceBytes ||
+		c.totalLimit < 0 || c.totalLimit > store.MaxResourceBytes {
 		return &exitError{2, errors.New("invalid serve flags: provide origin and cache-dir and check listener, duration and capacity settings")}
 	}
 	if err := checkListen(c.address); err != nil {
@@ -123,7 +127,8 @@ func (c serveConfig) serve(ctx context.Context, out io.Writer, logger *slog.Logg
 	}
 	defer origin.Close()
 	cache, err := store.Open(store.Config{Root: c.root, MaxVariants: c.variants,
-		MaxObject: c.objectLimit, MaxResourceBytes: c.resourceLimit, Now: clock.Now, Hook: hook})
+		MaxObject: c.objectLimit, MaxResourceBytes: c.resourceLimit, MaxTotalBytes: c.totalLimit,
+		Now: clock.Now, Hook: hook})
 	if err != nil {
 		return err
 	}

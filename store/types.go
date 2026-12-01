@@ -23,6 +23,7 @@ var (
 	ErrConflict    = errors.New("selection changed before publication")
 	ErrModeChanged = errors.New("the response changed the resource's vary fields")
 	ErrTooLarge    = errors.New("object exceeds configured limit")
+	ErrCapacity    = errors.New("active body total exceeds configured limit")
 	ErrCorrupt     = errors.New("cached data failed verification")
 	ErrLocked      = errors.New("store already has an active writer")
 )

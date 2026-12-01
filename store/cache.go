@@ -24,6 +24,7 @@ type Config struct {
 	MaxVariants      int
 	MaxObject        int64
 	MaxResourceBytes int64
+	MaxTotalBytes    int64
 	Now              func() time.Time
 	Hook             Hook
 }
@@ -36,6 +37,7 @@ type Cache struct {
 	maxVariants   int
 	maxObject     int64
 	resourceLimit int64
+	totalLimit    int64
 	now           func() time.Time
 	hook          Hook
 	stats         counters
@@ -51,23 +53,25 @@ type counters struct {
 	metadataUpdates atomic.Uint64
 	conflicts       atomic.Uint64
 	retirements     atomic.Uint64
+	capacity        atomic.Uint64
 }
 
 type Status struct {
-	Format          int    `json:"format"`
-	Resources       int    `json:"resources"`
-	Variants        int    `json:"variants"`
-	ActiveObjects   int    `json:"active_objects"`
-	ActiveBytes     int64  `json:"active_bytes"`
-	Selections      uint64 `json:"selections"`
-	Comparisons     uint64 `json:"comparisons"`
-	BodyOpens       uint64 `json:"body_opens"`
-	BodyBytes       uint64 `json:"body_bytes"`
-	ReadFailures    uint64 `json:"read_failures"`
-	Writes          uint64 `json:"writes"`
-	MetadataUpdates uint64 `json:"metadata_updates"`
-	Conflicts       uint64 `json:"conflicts"`
-	Retirements     uint64 `json:"retirements"`
+	Format             int    `json:"format"`
+	Resources          int    `json:"resources"`
+	Variants           int    `json:"variants"`
+	ActiveObjects      int    `json:"active_objects"`
+	ActiveBytes        int64  `json:"active_bytes"`
+	Selections         uint64 `json:"selections"`
+	Comparisons        uint64 `json:"comparisons"`
+	BodyOpens          uint64 `json:"body_opens"`
+	BodyBytes          uint64 `json:"body_bytes"`
+	ReadFailures       uint64 `json:"read_failures"`
+	Writes             uint64 `json:"writes"`
+	MetadataUpdates    uint64 `json:"metadata_updates"`
+	Conflicts          uint64 `json:"conflicts"`
+	Retirements        uint64 `json:"retirements"`
+	CapacityRejections uint64 `json:"capacity_rejections"`
 }
 
 func Open(config Config) (*Cache, error) {
@@ -76,7 +80,8 @@ func Open(config Config) (*Cache, error) {
 	}
 	if config.MaxVariants < 0 || config.MaxVariants > 65536 ||
 		config.MaxObject < 0 || config.MaxObject > MaxObjectBytes ||
-		config.MaxResourceBytes < 0 || config.MaxResourceBytes > MaxResourceBytes {
+		config.MaxResourceBytes < 0 || config.MaxResourceBytes > MaxResourceBytes ||
+		config.MaxTotalBytes < 0 || config.MaxTotalBytes > MaxResourceBytes {
 		return nil, errors.New("invalid cache capacity")
 	}
 	if config.MaxVariants == 0 {
@@ -106,7 +111,7 @@ func Open(config Config) (*Cache, error) {
 	cache := &Cache{
 		layout: p, lock: lock, current: make(map[string]*snapshot),
 		maxVariants: config.MaxVariants, maxObject: config.MaxObject, now: config.Now, hook: config.Hook,
-		resourceLimit: config.MaxResourceBytes,
+		resourceLimit: config.MaxResourceBytes, totalLimit: config.MaxTotalBytes,
 	}
 	if err := cache.load(); err != nil {
 		cache.Close()
@@ -190,6 +195,7 @@ func (c *Cache) Status() Status {
 	result.MetadataUpdates = c.stats.metadataUpdates.Load()
 	result.Conflicts = c.stats.conflicts.Load()
 	result.Retirements = c.stats.retirements.Load()
+	result.CapacityRejections = c.stats.capacity.Load()
 	return result
 }
 
@@ -201,4 +207,37 @@ func activeObjects(snapshots map[string]*snapshot) map[string]Object {
 		}
 	}
 	return active
+}
+
+// activeBytes charges every distinct active object once, across all
+// resources. Variants within a resource and variants in different resources
+// that reference the same object share a single charge.
+func activeBytes(snapshots map[string]*snapshot, key string, records []Record) int64 {
+	seen := make(map[string]struct{})
+	var total int64
+	for currentKey, s := range snapshots {
+		if currentKey == key {
+			continue
+		}
+		for _, record := range s.data.Records {
+			if _, present := seen[record.Object.SHA256]; present {
+				continue
+			}
+			seen[record.Object.SHA256] = struct{}{}
+			total += record.Object.Bytes
+		}
+	}
+	for _, record := range records {
+		if _, present := seen[record.Object.SHA256]; present {
+			continue
+		}
+		seen[record.Object.SHA256] = struct{}{}
+		total += record.Object.Bytes
+	}
+	return total
+}
+
+// totalActiveBytes reports the bytes charged by the current manifests.
+func (c *Cache) totalActiveBytes() int64 {
+	return activeBytes(c.current, "", nil)
 }

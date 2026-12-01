@@ -25,6 +25,7 @@ To load serve options from a file, pass `serve -config settings.json`. JSON fiel
 - Shared freshness uses `s-maxage`, `max-age` or `Expires`. Age includes the origin Date/Age, response delay and time resident in the cache. A stale GET can revalidate with ETag or Last-Modified. A matching 304 updates freshness metadata and keeps the same body digest. An unusable 304 triggers a complete origin fetch.
 - A fresh representation can answer a HEAD or client conditional request. A HEAD that goes upstream returns the origin's headers and stays read-only. Authorization, Cookie, Range and unsupported client preconditions go to the origin. Responses marked private or no-store and responses setting cookies are excluded from shared storage.
 - `X-Varydock-Cache` reports the delivery outcome. `Cache-Status` adds the forwarding reason and status or the remaining lifetime where available. At the configured capacity, the proxy queues a bounded number of requests and replies with 503 if admission fails.
+- `-max-total-bytes` caps the active body bytes across every resource. An object referenced by several variants or by different resources is charged once, and replacing the last reference releases its charge. Concurrent publications share the limit. When a publication would exceed it, the origin response is still delivered to the client, the previous records are left untouched, and the outcome is counted as a capacity rejection. A cache reopened above the limit keeps its stored representations usable; new writes may only hold or lower the active total until it returns within the limit.
 - V1 uses bounded full-body buffering and a narrow end-to-end metadata merge for origin 304. Other protocol modes include a fixed HTTP loopback origin, no redirect following, no stale-on-error delivery, origin handling of byte ranges, and conservative retirement after observing a new Vary field set.
 
 ## State and operations
@@ -36,7 +37,7 @@ To load serve options from a file, pass `serve -config settings.json`. JSON fiel
 | Entry point | Result |
 | --- | --- |
 | `GET /v1/health` | Journal readiness and latest synced sequence |
-| `GET /v1/status` | Cache and request counters |
+| `GET /v1/status` | Cache and request counters, including `capacity_rejections` |
 | `GET /v1/storage?target=/page` | Current representation inventory, Age and policy |
 | `GET /v1/events?limit=20` | Recent v1 events |
 | `GET /v1/report?target=/page` | Aggregated outcomes, attempts and transport time |

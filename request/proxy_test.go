@@ -83,9 +83,18 @@ type harness struct {
 
 func start(t testing.TB, root, origin string, clock *observe.Clock) *harness {
 	t.Helper()
+	return startWith(t, root, origin, clock, nil)
+}
+
+func startWith(t testing.TB, root, origin string, clock *observe.Clock, configure func(*store.Config)) *harness {
+	t.Helper()
 	h := &harness{root: root, clock: clock, fault: new(observe.Faults)}
+	config := store.Config{Root: root, Now: clock.Now, Hook: h.fault.Check}
+	if configure != nil {
+		configure(&config)
+	}
 	var err error
-	h.cache, err = store.Open(store.Config{Root: root, Now: clock.Now, Hook: h.fault.Check})
+	h.cache, err = store.Open(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,5 +301,45 @@ func TestOriginReplacementDoesNotConsumeFailedResponse(t *testing.T) {
 	}
 	if _, err := store.Open(store.Config{Root: h.root}); !errors.Is(err, store.ErrLocked) {
 		t.Fatalf("writer lock: %v", err)
+	}
+}
+
+func TestCapacityRejectionStillDeliversOriginResponse(t *testing.T) {
+	clock := observe.NewClock(epoch)
+	f := &fixture{clock: clock, version: 1}
+	origin := httptest.NewServer(http.HandlerFunc(f.handle))
+	defer origin.Close()
+	h := startWith(t, t.TempDir(), origin.URL, clock, func(c *store.Config) {
+		c.MaxTotalBytes = 10
+	})
+	en := http.Header{"Accept-Language": {"en"}}
+	fr := http.Header{"Accept-Language": {"fr"}}
+	seed := ask(t, h, "GET", "/page", en)
+	expect(t, seed, 200, "MISS", "/page:en:1")
+	before := h.cache.Status()
+	if before.ActiveBytes != int64(len(seed.body)) {
+		t.Fatalf("seed bytes: %+v", before)
+	}
+	// A different variant would raise the total past the limit.
+	rejected := ask(t, h, "GET", "/page", fr)
+	expect(t, rejected, 200, "MISS", "/page:fr:1")
+	if rejected.header.Get("X-Varydock-Cache") != "MISS" {
+		t.Fatalf("delivery outcome changed: %v", rejected.header)
+	}
+	// The origin bytes still reached the client and the old record is intact.
+	expect(t, ask(t, h, "GET", "/page", en), 200, "HIT", "/page:en:1")
+	after := h.cache.Status()
+	if after.Variants != 1 || after.ActiveBytes != before.ActiveBytes {
+		t.Fatalf("old record was not retained: %+v", after)
+	}
+	if after.CapacityRejections != 1 {
+		t.Fatalf("capacity rejection was not counted: %+v", after)
+	}
+	e := h.journal.Recent(2)[0]
+	if e.Failure != "total-capacity-limit" || e.Outcome != observe.Miss {
+		t.Fatalf("event %+v", e)
+	}
+	if e.Delivered != nil {
+		t.Fatalf("rejected representation was recorded as delivered: %+v", e.Delivered)
 	}
 }

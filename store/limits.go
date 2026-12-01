@@ -38,3 +38,24 @@ func (c *Cache) boundRecords(records []Record) ([]Record, error) {
 	}
 	return slices.Clone(records[first:]), nil
 }
+
+// checkCapacity enforces the cross-resource active body total. Objects shared
+// by any number of variants or resources are charged once, and replacing a
+// reference releases the old charge. A cache reopened above the limit keeps
+// its existing representations usable; new writes may only hold or lower the
+// total until it is back within the limit.
+func (c *Cache) checkCapacity(key string, records []Record) error {
+	if c.totalLimit == 0 {
+		return nil
+	}
+	before := c.totalActiveBytes()
+	after := activeBytes(c.current, key, records)
+	allowed := c.totalLimit
+	if before > allowed {
+		allowed = before
+	}
+	if after > allowed {
+		return fmt.Errorf("%w: active bodies would reach %d bytes", ErrCapacity, after)
+	}
+	return nil
+}

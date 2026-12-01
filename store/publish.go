@@ -211,6 +211,10 @@ func (c *Cache) commit(ctx context.Context, current *snapshot, resource Resource
 			return Receipt{}, err
 		}
 	}
+	if err := c.checkCapacity(resource.Key(), next.Records); err != nil {
+		c.stats.capacity.Add(1)
+		return Receipt{}, err
+	}
 	key := resource.Key()
 	visible, err := c.layout.write(key, next, func() error {
 		return c.check(ctx, BeforeManifest, kind, resource, revision)
