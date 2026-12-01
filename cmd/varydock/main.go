@@ -22,6 +22,9 @@ Usage:
   varydock report   -cache-dir ./var
   varydock replay   -cache-dir ./var
   varydock collect  -cache-dir ./var
+  varydock archive  -cache-dir ./var -out ./deliveries
+  varydock archive-list   -archive ./deliveries
+  varydock archive-verify -archive ./deliveries
   varydock version
 
 Use -h after a command to see its flags.
@@ -81,6 +84,12 @@ func run(ctx context.Context, args []string, out, diagnostic io.Writer) error {
 		return replayCommand(flags, out, diagnostic)
 	case "collect":
 		return collectCommand(flags, out, diagnostic)
+	case "archive":
+		return archiveCommand(ctx, flags, out, diagnostic)
+	case "archive-list":
+		return archiveListCommand(flags, out, diagnostic)
+	case "archive-verify":
+		return archiveVerifyCommand(flags, out, diagnostic)
 	default:
 		return &exitError{2, fmt.Errorf("unknown command %q", command)}
 	}

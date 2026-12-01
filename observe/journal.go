@@ -144,6 +144,9 @@ func (f Filter) includes(e Event) bool {
 		(f.Target == "" || e.Resource.Target == f.Target)
 }
 
+// Includes reports whether an event matches the exported filter.
+func (f Filter) Includes(e Event) bool { return f.includes(e) }
+
 func ReadEvents(path string, include func(Event) error) error {
 	f, err := os.Open(path)
 	if err != nil {

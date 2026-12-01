@@ -48,8 +48,20 @@ To load serve options from a file, pass `serve -config settings.json`. JSON fiel
 | `varydock checkpoint -cache-dir ./var -out ./saved` | Snapshot a stopped writer's active v1 state and journal |
 | `varydock diff -from ./saved -to ./var` | Compare representation revisions, headers and object references |
 | `varydock collect -cache-dir ./var` | List unreachable objects. Pass `-apply` with the server stopped to remove them |
+| `varydock archive -cache-dir ./var -out ./deliveries` | Export completed HTTP deliveries into a portable, self-contained archive |
+| `varydock archive-list -archive ./deliveries` | List archived deliveries, or show one with `-sequence N` (add `-body`) |
+| `varydock archive-verify -archive ./deliveries` | Self-contained integrity check; issues exit with status 3 |
 
 For a consistent multi-file audit or inventory, stop the writer first. A checkpoint keeps the original manifest and journal encoding. Add `-retained` to include inactive objects. The checkpoint directory can itself be opened by `serve`.
+
+## Delivery archive
+
+`archive` turns the request journal into a portable, self-contained record of the deliveries the proxy actually completed. The journal is the authority for request sequence numbers, so each archived delivery is keyed by its sequence.
+
+- A delivery is archived only when the request wrote a complete response backed by a stored representation. Each delivery keeps the response status, the end-to-end header fields in stored order, the variant and generation, and a content-addressed body object under `objects/`. HEAD requests and 204/304 responses are stored without a body.
+- Objects are copied once by SHA-256 and re-verified on read, so the archive is a frozen snapshot. Later representation generations, retirements and `collect` in the source cache never change an archived delivery, and the archive reads without the origin or the live cache.
+- Requests that did not complete a stored delivery stay discoverable but never count as one. They are listed as `unrecordable` with a reason: origin/capacity failures (`uncompleted`), downstream disconnects (`canceled`), bypassed or non-stored responses (`not-stored`), and generations already superseded or collected before export (`generation-unavailable`). Their full origin exchange trail is in `attempts.v1.jsonl`.
+- Export is resumable and idempotent. Re-running `archive` over the same destination takes an advisory lock, skips sequences already present, rebuilds any corrupt or missing object or delivery file, and never lists a completed sequence more than once. `index.json` is replaced atomically as the progress marker; `archive-verify` cross-checks the index, every delivery and every object hash without consulting the source.
 
 ## Test and demo
 
